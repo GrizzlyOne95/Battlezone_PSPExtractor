@@ -41,3 +41,4 @@ ffprobe.exe
 *.[pP][mM][fF]
 PSP_GAME/
 pspjsons*
+port_tables.json

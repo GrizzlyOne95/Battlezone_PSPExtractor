@@ -50,8 +50,8 @@ Findings are documented in `reverse_engineering/PSP_GAME_CODE.md`.
 - `PORT_AUDIT.md`: every gameplay system with its verification status
 - `AI_SPEC.md` (tank AI and controls) and `LEVEL_FORMAT.md` (`.LVL` entity records)
 - `bzpsp_constants.json`: code constants with their `BOOT.BIN` and PPSSPP addresses
-- `port_tables.json`: tank, tweak, weapon and projectile tables as normalized JSON; rebuild it from
-  your own extraction:
+- `port_tables.json`: tank, tweak, weapon and projectile tables as normalized JSON. It isn't in
+  this repository; build it from your own extraction:
 
 ```powershell
 python scripts\build_port_tables.py --tables <data_tables_json or USRDIR\leveldata> --out port_tables.json
@@ -70,7 +70,7 @@ python reverse_engineering\port\validation\contact_traces.py
 ```
 
 ## Game Files
-This repository doesn't include the game's executables or level data. Supply your own copy of the game.
+This repository doesn't include the game's executables, level data or data tables. Supply your own copy of the game.
 `.gitignore` covers the usual PSP disc and firmware file types, so local copies stay local.
 
 ## Source Requirements

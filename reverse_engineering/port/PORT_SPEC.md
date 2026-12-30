@@ -13,12 +13,12 @@ implement directly.
 | `LEVEL_FORMAT.md` | `.LVL` entity records and every entity type's properties |
 | `physics_materials.json` | The 58 contact materials (restitution, friction, grip) from `.data 0x24c7c0` |
 | `bzpsp_constants.json` | 72 constants from the code, each with unit, `BOOT.BIN` address, PPSSPP address and evidence |
-| `port_tables.json` | Shipped data tables (tank motion, tweaks, 39 weapons, 34 projectiles) normalized to snake_case JSON |
+| `port_tables.json` | Shipped data tables (tank motion, tweaks, 39 weapons, 34 projectiles) normalized to snake_case JSON. Not in this repository; build it as below |
 | `reference/` | C++17 reference implementation (tank drive/hover, damage, projectiles, collisions, match rules) with tests |
 | `validation/` | Runs the game's own functions from `BOOT.BIN` under a CPU emulator and records golden traces |
 | `golden/` | Recorded traces: 1,809 tank ticks, 37 damage hits and 72 contact impulses the reference must reproduce |
 
-Regenerate `port_tables.json` from your own extraction:
+Build `port_tables.json` from your own extraction:
 
 ```text
 python scripts/build_port_tables.py --tables <data_tables_json | USRDIR/leveldata> --out port_tables.json
@@ -795,5 +795,5 @@ mapping. Use the PPSSPP debugger (memory view and breakpoints) with a module bas
 - **Scripted steering** (input `+0x10c`, a direction at input `+0x170…`) isn't modeled. It
   zeroes throttle and strafe and stops nitro; player and AI driving don't use it.
 - **Stick sign convention** and **BZ98R handedness** (§2) need one runtime check each.
-- The shipped tables here are from the US disc. The EU disc's tables may differ; run
+- The table values quoted here are from the US disc. The EU disc's tables may differ; run
   `build_port_tables.py` on each.
