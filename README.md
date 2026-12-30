@@ -59,13 +59,19 @@ python scripts\build_port_tables.py --tables <data_tables_json or USRDIR\levelda
 
 - `reference/`: engine-neutral C++17 reference implementation with tests (`cmake -S reverse_engineering/port/reference -B build/ref`, then `ctest --test-dir build/ref`)
 - `validation/` + `golden/`: runs the game's own tank, damage and collision-impulse functions from `BOOT.BIN` under
-  the Unicorn CPU emulator (`pip install unicorn`) and records traces the reference must match:
+  the Unicorn CPU emulator (`pip install unicorn`) and records traces the reference must match.
+  `BOOT.BIN` isn't in this repository. Copy it from your own disc to `reverse_engineering/BOOT.BIN`
+  (Git ignores it there), or pass its path with `--boot`:
 
 ```powershell
 python reverse_engineering\port\validation\tank_traces.py
 python reverse_engineering\port\validation\damage_traces.py
 python reverse_engineering\port\validation\contact_traces.py
 ```
+
+## Game Files
+This repository doesn't include the game's executables or level data. Supply your own copy of the game.
+`.gitignore` covers the usual PSP disc and firmware file types, so local copies stay local.
 
 ## Source Requirements
 - Python 3.12+ on Windows

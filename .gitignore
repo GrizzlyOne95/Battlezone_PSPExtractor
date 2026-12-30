@@ -22,3 +22,22 @@ bzpsp_gui_config.json
 # Optional local FFmpeg binaries used for packaging
 ffmpeg.exe
 ffprobe.exe
+
+# Game and firmware files: keep your own copies local, never commit them
+*.[bB][iI][nN]
+*.[sS][fF][oO]
+*.[pP][bB][pP]
+*.[pP][rR][xX]
+*.[iI][sS][oO]
+*.[cC][sS][oO]
+*.[lL][vV][lL]
+*.[rR][wW][sS]
+*.[tT][xX][dD]
+*.[dD][fF][fF]
+*.[bB][nN][kK]
+*.[mM][eE][tT]
+*.[vV][aA][gG]
+*.[aA][tT]3
+*.[pP][mM][fF]
+PSP_GAME/
+pspjsons*

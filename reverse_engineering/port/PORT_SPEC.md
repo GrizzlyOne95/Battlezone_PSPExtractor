@@ -732,8 +732,10 @@ Approximate ODF mapping per size (small / medium / large):
 ### 8.1 Golden traces from the game's own code (done)
 
 `validation/pspemu.py` loads `BOOT.BIN`, applies its relocations and runs game functions in
-Unicorn (`pip install unicorn`). Integer and FPU code runs natively. The PSP's VFPU vector
-instructions are interpreted following PPSSPP's register layout. A few calls are replaced:
+Unicorn (`pip install unicorn`). `BOOT.BIN` isn't in this repository: copy it from your own disc
+to `reverse_engineering/BOOT.BIN`, or pass its path with `--boot`. Integer and FPU
+code runs natively. The PSP's VFPU vector instructions are interpreted following PPSSPP's register
+layout. A few calls are replaced:
 
 - **Rigid-body accessors:** replaced with the simple-body model the physics library implements
   (`0x119060`): `v += J·(1/m)`, `L += τ`, `ω = I⁻¹L`.
