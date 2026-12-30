@@ -1,0 +1,293 @@
+Fixed vector maths on every system, player names, and clearer Windows errors
+
+The PSP's sine, cosine, arcsine, exp2 and log2 are computed by the
+framework instead of each system's maths library, so players on different
+systems compute the same match. Games get the player's own name, a Windows
+player without Vulkan sees a message, and texts about one other game are
+now general.
+
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 99c5088..479cb7a 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -25,6 +25,7 @@
+ #if defined(PORTABLEKIT_HAS_RENDERER)
+ #include "gpu/vulkan_renderer.hpp"
+ #include "ui/ui.hpp"
++#include <SDL3/SDL_messagebox.h>
+ #endif
+ 
+ #include <algorithm>
+@@ -1176,6 +1177,14 @@ gpu::VulkanRenderer *ensure_renderer() {
+         config.title = title;
+     if (!renderer->initialize(config, error)) {
+         std::cerr << "Renderer: unavailable (" << error << "); running headless\n";
++        // Without a window nothing would tell a player why nothing appears.
++        const std::string text = std::string("The game cannot draw: ") + error +
++                                 "\n\nIt needs a graphics driver with Vulkan. Updating the driver usually helps.";
++        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, portablekit::game().project_name, text.c_str(), nullptr);
++#if defined(_WIN32)
++        // A game nobody can see or close is no use to a player.
++        throw psprecomp::Error("no window to draw in: " + error);
++#endif
+         return nullptr;
+     }
+     media().renderer = std::move(renderer);
+diff --git a/host/hle/hle_system.cpp b/host/hle/hle_system.cpp
+index b53ce8d..c3ca2d6 100644
+--- a/host/hle/hle_system.cpp
++++ b/host/hle/hle_system.cpp
+@@ -3,6 +3,7 @@
+ // part of sceUtility. sceWlanDrv is with the ad hoc calls in hle_adhoc.cpp.
+ #include "../profile.hpp"
+ #include "hle_common.hpp"
++#include "adhoc/session.hpp"
+ 
+ #include "kernel/rtc_time.hpp"
+ #include "overlays.hpp"
+@@ -282,7 +283,9 @@ void register_platform(HleRegistrar &hle) {
+             kernel().finish(ctx, kInvalidId);
+             return;
+         }
+-        write_cstring(rt.memory(), arg(ctx, 1), "PortableKit", arg(ctx, 2));
++        // The name other players see, which games show as the player's own.
++        const std::string name = adhoc_player_name();
++        write_cstring(rt.memory(), arg(ctx, 1), name.c_str(), arg(ctx, 2));
+         kernel().finish(ctx, 0u);
+     });
+     hle.add("sceUtility", "sceUtilityGetSystemParamInt", [](Runtime &rt, AllegrexContext &ctx) {
+diff --git a/host/ui/menu.cpp b/host/ui/menu.cpp
+index e422107..50aa1b5 100644
+--- a/host/ui/menu.cpp
++++ b/host/ui/menu.cpp
+@@ -1111,8 +1111,8 @@ void play_together() {
+         const adhoc::ServerStatus status = adhoc_host_status();
+         const std::string suffix =
+             status.adhocctl_port == adhoc::kAdhocctlPort ? std::string() : ":" + std::to_string(status.adhocctl_port);
+-        info_row("Hosting", players_text(status.players.size()) + " connected. Everyone now enters the Online Guild "
+-                                                                  "Hall and picks the same hall.");
++        info_row("Hosting", players_text(status.players.size()) + " connected. Everyone now opens the game's own "
++                                                                  "multiplayer menu.");
+         const std::vector<adhoc::LocalAddress> addresses = adhoc::local_addresses();
+         if (addresses.empty()) info_row("Your addresses", "No network is connected");
+         for (const adhoc::LocalAddress &address : addresses) {
+@@ -1133,7 +1133,7 @@ void play_together() {
+             const adhoc::ServerPlayer &player = status.players[i];
+             ImGui::PushID(static_cast<int>(i));
+             info_row(player.nickname.c_str(),
+-                     player.address + "   " + (player.group ? group_name(*player.group) : std::string("not in a hall")));
++                     player.address + "   " + (player.group ? group_name(*player.group) : std::string("not in a game")));
+             ImGui::PopID();
+         }
+         ImGui::PopID();
+@@ -1149,7 +1149,7 @@ void play_together() {
+         if (button_row("Host a session###hosting",
+                        {false, {},
+                         "Runs a server in this game for the others to join: no other program, no port forwarding "
+-                        "on a local network or a VPN. Then everyone enters the Online Guild Hall."}))
++                        "on a local network or a VPN. Then everyone opens the game's multiplayer menu."}))
+             adhoc_host_start();
+         if (const std::string error = adhoc_host_error(); !error.empty()) info_row("Cannot host", error);
+     }
+@@ -1168,7 +1168,7 @@ void play_together() {
+         const std::string label = (joined(address) ? "Joined " : "Join ") + host.info.name + "   " + address + ", " +
+                                   players_text(host.info.players) + "###found " + std::to_string(host.info.session);
+         if (button_row(label.c_str(), {false, {}, "A session hosted on this network. Joining it takes you out of any "
+-                                                  "other; then enter the Online Guild Hall."}))
++                                                  "other; then open the game's multiplayer menu."}))
+             adhoc_join(address);
+     }
+     if (hosts.empty()) info_row("On this network", "Looking for hosted sessions…");
+@@ -1198,7 +1198,7 @@ void Menu::network() {
+     section("Ad hoc play");
+     if (toggle_row("Ad hoc play", s.adhoc,
+                    options_for("network.adhoc", "Multiplayer with other players. Off, the game says the wireless "
+-                                                "switch is off. Turning it off in a gathering hall leaves it."))) {
++                                                "switch is off. Turning it off during a network game leaves the game."))) {
+         s.adhoc = !s.adhoc;
+         settings::save();
+         adhoc_apply_settings();
+diff --git a/host/ui/setup_screens.cpp b/host/ui/setup_screens.cpp
+index d440b66..713eecc 100644
+--- a/host/ui/setup_screens.cpp
++++ b/host/ui/setup_screens.cpp
+@@ -106,7 +106,7 @@ bool SetupScreens::introduce(const fs::path &data_dir) {
+             ImGui::Dummy({0.0f, font() * 0.3f});
+             paragraph(std::string(portablekit::game().project_name) + " plays " + portablekit::game().game_title +
+                       " from your own copy of the game. It needs the disc image of the game's PSP disc, " +
+-                      portablekit::game().disc_id_display + ", as an .iso file: the PlayStation 3 release carries it.");
++                      portablekit::game().disc_id_display + ", as an .iso file.");
+             ImGui::Dummy({0.0f, font() * 0.4f});
+ #if defined(PORTABLEKIT_ANDROID_APP)
+             paragraph(std::string("Choose the image next, in Android's file picker. ") + portablekit::game().project_name + " copies it into its own storage (an "
+diff --git a/include/psprecomp/allegrex_context.hpp b/include/psprecomp/allegrex_context.hpp
+index a32c3a2..d9d57d3 100644
+--- a/include/psprecomp/allegrex_context.hpp
++++ b/include/psprecomp/allegrex_context.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "psprecomp/fixed_math.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <bit>
+@@ -1268,8 +1269,8 @@ struct alignas(16) AllegrexContext {
+         const float original_source =
+             std::bit_cast<float>(vfpu_scalar_bits(source_register & 0x7Fu));
+         constexpr float half_pi = 1.57079632679489661923f;
+-        float sine = std::sin(source[0] * half_pi);
+-        const float original_cosine = std::cos(original_source * half_pi);
++        float sine = psprecomp::fixed::sin(source[0] * half_pi);
++        const float original_cosine = psprecomp::fixed::cos(original_source * half_pi);
+         if ((immediate & 0x10u) != 0u)
+             sine = std::bit_cast<float>(std::bit_cast<std::uint32_t>(sine) ^ 0x80000000u);
+ 
+@@ -1287,7 +1288,7 @@ struct alignas(16) AllegrexContext {
+             const std::size_t source_index = vfpu_scalar_index(source_register & 0x7Fu);
+             for (std::uint32_t lane = 0u; lane < length && lane < 4u; ++lane) {
+                 if (vfpu_vector_lane_index(destination_register, length, lane) == source_index) {
+-                    cosine = std::cos(value[lane] * half_pi);
++                    cosine = psprecomp::fixed::cos(value[lane] * half_pi);
+                     break;
+                 }
+             }
+diff --git a/include/psprecomp/fixed_math.hpp b/include/psprecomp/fixed_math.hpp
+new file mode 100644
+index 0000000..3a29a0c
+--- /dev/null
++++ b/include/psprecomp/fixed_math.hpp
+@@ -0,0 +1,99 @@
++#pragma once
++
++// The transcendental functions of the PSP's vector unit, computed the same
++// way everywhere. Each system's maths library rounds these a little
++// differently, and MinGW's uses the x87 unit, whose results depend on the
++// processor. Games that keep network players in step by computing the same
++// match on every machine need the same bits on all of them.
++//
++// Only + - * /, sqrt and floor are used, which IEEE 754 fixes exactly, in
++// double precision; the result is rounded to float at the end. Build without
++// floating-point contraction.
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++
++namespace psprecomp::fixed {
++
++namespace detail {
++inline constexpr double kPi = 3.14159265358979323846;
++inline constexpr double kLn2 = 0.69314718055994530942;
++
++// Taylor series on |r| <= pi/4, to about 1e-16.
++inline double sin_core(double r) noexcept {
++    const double z = r * r;
++    return r * (1.0 + z * (-1.0 / 6.0 + z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0 +
++           z * (-1.0 / 39916800.0 + z * (1.0 / 6227020800.0 + z * (-1.0 / 1307674368000.0))))))));
++}
++inline double cos_core(double r) noexcept {
++    const double z = r * r;
++    return 1.0 + z * (-0.5 + z * (1.0 / 24.0 + z * (-1.0 / 720.0 + z * (1.0 / 40320.0 + z * (-1.0 / 3628800.0 +
++           z * (1.0 / 479001600.0 + z * (-1.0 / 87178291200.0 + z * (1.0 / 20922789888000.0))))))));
++}
++// sin(x + quarter * pi/2)
++inline float sin_from(float value, double quarter) noexcept {
++    const double x = value;
++    if (!(x - x == 0.0)) return std::numeric_limits<float>::quiet_NaN(); // infinite or not a number
++    const double turns = std::floor(x * (2.0 / kPi) + 0.5);
++    // pi/2 in two parts, so the difference keeps its precision.
++    const double r = (x - turns * 1.57079632673412561417) - turns * 6.07710050650619224932e-11;
++    const double sum = turns + quarter;
++    switch (static_cast<int>(sum - 4.0 * std::floor(sum * 0.25))) {
++    case 0: return static_cast<float>(sin_core(r));
++    case 1: return static_cast<float>(cos_core(r));
++    case 2: return static_cast<float>(-sin_core(r));
++    default: return static_cast<float>(-cos_core(r));
++    }
++}
++// On 0 <= x <= 1/2.
++inline double asin_core(double x) noexcept {
++    const double z = x * x;
++    double term = x, sum = x;
++    for (int n = 1; n <= 24; ++n) {
++        term = term * z * static_cast<double>(2 * n - 1) / static_cast<double>(2 * n);
++        sum = sum + term / static_cast<double>(2 * n + 1);
++    }
++    return sum;
++}
++} // namespace detail
++
++inline float sin(float x) noexcept { return x == 0.0f ? x : detail::sin_from(x, 0.0); }
++inline float cos(float x) noexcept { return detail::sin_from(x, 1.0); }
++
++inline float asin(float value) noexcept {
++    const double x = std::fabs(static_cast<double>(value));
++    if (!(x <= 1.0)) return std::numeric_limits<float>::quiet_NaN();
++    const double angle = x <= 0.5 ? detail::asin_core(x)
++                                  : detail::kPi / 2.0 - 2.0 * detail::asin_core(std::sqrt((1.0 - x) * 0.5));
++    return static_cast<float>(std::signbit(value) ? -angle : angle);
++}
++
++inline float exp2(float value) noexcept {
++    if (value != value) return value;
++    if (value >= 128.0f) return std::numeric_limits<float>::infinity();
++    if (value < -151.0f) return 0.0f;
++    const double whole = std::floor(static_cast<double>(value) + 0.5);
++    const double f = (static_cast<double>(value) - whole) * detail::kLn2;
++    double sum = 1.0;
++    for (int n = 14; n >= 1; --n) sum = 1.0 + sum * f / static_cast<double>(n);
++    const double scale = std::bit_cast<double>(static_cast<std::uint64_t>(static_cast<std::int64_t>(whole) + 1023) << 52u);
++    return static_cast<float>(sum * scale);
++}
++
++inline float log2(float value) noexcept {
++    if (value != value || value < 0.0f) return std::numeric_limits<float>::quiet_NaN();
++    if (value == 0.0f) return -std::numeric_limits<float>::infinity();
++    if (value == std::numeric_limits<float>::infinity()) return value;
++    // Every float is a normal double.
++    const auto bits = std::bit_cast<std::uint64_t>(static_cast<double>(value));
++    auto exponent = static_cast<std::int64_t>(bits >> 52u) - 1023;
++    double m = std::bit_cast<double>((bits & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull);
++    if (m > 1.41421356237309504880) { m = m * 0.5; ++exponent; }
++    const double s = (m - 1.0) / (m + 1.0), z = s * s;
++    double sum = 0.0;
++    for (int n = 12; n >= 0; --n) sum = sum * z + 1.0 / static_cast<double>(2 * n + 1);
++    return static_cast<float>(static_cast<double>(exponent) + 2.0 * s * sum / detail::kLn2);
++}
++
++} // namespace psprecomp::fixed
+diff --git a/src/interpreter.cpp b/src/interpreter.cpp
+index 80387d4..f2e5b92 100644
+--- a/src/interpreter.cpp
++++ b/src/interpreter.cpp
+@@ -7,6 +7,7 @@
+ #include "psprecomp/guest_memory.hpp"
+ #include "psprecomp/runtime.hpp"
+ 
++#include "psprecomp/fixed_math.hpp"
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
+@@ -167,15 +168,15 @@ void charge_entry(std::uint32_t pc, std::uint64_t instructions) {
+     case 5u: return value < -1.0f ? -1.0f : (value > 1.0f ? 1.0f : value); // vsat1
+     case 16u: return 1.0f / value;                                     // vrcp
+     case 17u: return 1.0f / std::sqrt(value);                          // vrsq
+-    case 18u: return std::sin(value * half_pi);                        // vsin
+-    case 19u: return std::cos(value * half_pi);                        // vcos
+-    case 20u: return std::exp2(value);                                 // vexp2
+-    case 21u: return std::log2(value);                                 // vlog2
++    case 18u: return psprecomp::fixed::sin(value * half_pi);                        // vsin
++    case 19u: return psprecomp::fixed::cos(value * half_pi);                        // vcos
++    case 20u: return psprecomp::fixed::exp2(value);                                 // vexp2
++    case 21u: return psprecomp::fixed::log2(value);                                 // vlog2
+     case 22u: return std::fabs(std::sqrt(value));                      // vsqrt
+-    case 23u: return std::asin(value) * two_over_pi;                   // vasin
++    case 23u: return psprecomp::fixed::asin(value) * two_over_pi;                   // vasin
+     case 24u: return -1.0f / value;                                    // vnrcp
+-    case 26u: return -std::sin(value * half_pi);                       // vnsin
+-    default: return 1.0f / std::exp2(value);                           // vrexp2
++    case 26u: return -psprecomp::fixed::sin(value * half_pi);                       // vnsin
++    default: return 1.0f / psprecomp::fixed::exp2(value);                           // vrexp2
+     }
+ }
+ 

@@ -1,0 +1,513 @@
+Pace ad hoc play to real time, allow writing to a just-accepted stream, add tests
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b612b11..f737033 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -241,6 +241,23 @@ if(PSPRECOMP_BUILD_TESTS)
+     endif()
+     set_target_properties(portablekit_adhoc_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+     add_test(NAME portablekit_adhoc_tests COMMAND portablekit_adhoc_tests)
++
++    add_executable(portablekit_adhoc_game_tests
++        "${PORTABLEKIT_ROOT}/tests/adhoc_game_tests.cpp"
++        "${PORTABLEKIT_ROOT}/tests/test_profile.cpp"
++        "${PORTABLEKIT_ROOT}/host/profile.cpp"
++        "${PORTABLEKIT_ROOT}/host/adhoc/client.cpp"
++        "${PORTABLEKIT_ROOT}/host/adhoc/game_mode.cpp"
++        "${PORTABLEKIT_ROOT}/host/adhoc/matching.cpp"
++        "${PORTABLEKIT_ROOT}/host/adhoc/server.cpp")
++    target_include_directories(portablekit_adhoc_game_tests PRIVATE
++        "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/include")
++    target_link_libraries(portablekit_adhoc_game_tests PRIVATE Threads::Threads)
++    if(WIN32)
++        target_link_libraries(portablekit_adhoc_game_tests PRIVATE ws2_32 iphlpapi)
++    endif()
++    set_target_properties(portablekit_adhoc_game_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_adhoc_game_tests COMMAND portablekit_adhoc_game_tests)
+ endif()
+ 
+ # Fixed-size memory pools (sceKernel*Fpl): their bookkeeping, with no kernel.
+diff --git a/host/adhoc/client.cpp b/host/adhoc/client.cpp
+index 7a13ef5..5ae9d86 100644
+--- a/host/adhoc/client.cpp
++++ b/host/adhoc/client.cpp
+@@ -351,6 +351,7 @@ struct StreamSocket {
+     std::uint32_t retries_left{};
+     // Accept
+     bool accept_pending{};
++    std::string before_link;  // framed data sent while accept_pending
+     bool closing{};
+ };
+ 
+@@ -841,6 +842,8 @@ struct Client::Impl {
+                                     "ptp accept " + std::to_string(socket.local_port) + " <- " +
+                                         format_mac(socket.peer) + " port " + std::to_string(socket.peer_port));
+                     if (!socket.link.active()) socket.state = StreamState::Disconnected;
++                    else socket.link.output += socket.before_link;
++                    socket.before_link.clear();
+                 }
+                 if (socket.link.failed) {
+                     socket.link.failed = false;
+@@ -1514,7 +1517,7 @@ StreamInfo Client::ptp_info(int handle) const {
+     info.peer = socket.peer;
+     info.peer_port = socket.peer_port;
+     info.readable = socket.kind == StreamKind::Listen ? socket.backlog.size() : socket.received.size();
+-    info.unsent = socket.link.output.size();
++    info.unsent = socket.link.output.size() + socket.before_link.size();
+     // The game's data among the queued bytes. The game's stream messages are
+     // small, so the queue holds at most a block or two, each with a 4-byte
+     // size in front; before the relay link is up it holds the init record.
+@@ -1538,15 +1541,19 @@ std::size_t Client::ptp_send(int handle, const void *data, std::size_t size) {
+     auto found = impl_->streams.find(handle);
+     if (found == impl_->streams.end()) return 0u;
+     StreamSocket &socket = found->second;
+-    if (socket.state != StreamState::Established || !socket.link.active()) return 0u;
+-    const std::size_t queued = socket.link.output.size();
++    // A stream just accepted can be written to at once, as on a PSP, although
++    // the network thread has yet to open its link: Battlezone does, and takes
++    // "would block" for a broken connection.
++    if (socket.state != StreamState::Established || (!socket.link.active() && !socket.accept_pending)) return 0u;
++    std::string &output = socket.accept_pending ? socket.before_link : socket.link.output;
++    const std::size_t queued = output.size();
+     const std::size_t room = queued >= socket.capacity ? 0u : socket.capacity - queued;
+     const std::size_t count = std::min(size, room);
+     const char *bytes = static_cast<const char *>(data);
+     for (std::size_t done = 0; done < count;) {
+         const std::size_t block = std::min(count - done, relay::kPtpBlockMax);
+-        wire::put32(socket.link.output, static_cast<std::uint32_t>(block));
+-        socket.link.output.append(bytes + done, block);
++        wire::put32(output, static_cast<std::uint32_t>(block));
++        output.append(bytes + done, block);
+         done += block;
+     }
+     socket.sent_total += count;
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index a901f3a..f5aaf3f 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "kernel/fast_loading.hpp"
+ #include "kernel/stall_watchdog.hpp"
++#include "hle/hle_common.hpp"
+ #include "kernel/load_trace.hpp"
+ #include "perf/frame_stats.hpp"
+ #include "settings/settings.hpp"
+@@ -519,7 +520,9 @@ bool Kernel::pace_to_real_time() {
+     // three times PSP speed on a 60-90 Hz display. Runs without a window, and
+     // the unthrottled setting (<prefix>_UNTHROTTLED), keep the unpaced clock.
+     static const bool windowed = portablekit::env("NO_RENDER") == nullptr;
+-    if (!windowed || settings::current().unthrottled) {
++    // Ad hoc play is paced even then: the others live in real time, and a PSP
++    // timeout must last as long as it does for them.
++    if ((!windowed && !adhoc_networking_on()) || settings::current().unthrottled) {
+         // Turning pacing back on starts from the current moment.
+         pacing_started_ = false;
+         return false;
+diff --git a/tests/adhoc_game_tests.cpp b/tests/adhoc_game_tests.cpp
+new file mode 100644
+index 0000000..dfd8177
+--- /dev/null
++++ b/tests/adhoc_game_tests.cpp
+@@ -0,0 +1,400 @@
++// Game mode and matching (adhoc/game_mode.hpp, adhoc/matching.hpp): first over
++// a link in memory that loses packets on purpose, with a clock of its own;
++// then between processes, through the built-in server and the real client.
++#include "adhoc/client.hpp"
++#include "adhoc/game_mode.hpp"
++#include "adhoc/matching.hpp"
++#include "adhoc/server.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <deque>
++#include <functional>
++#include <iostream>
++#include <memory>
++#include <random>
++#include <string>
++#include <thread>
++
++namespace {
++
++using namespace portablekit::adhoc;
++
++int failures = 0;
++void check(bool condition, const std::string &what) {
++    std::cout << (condition ? "ok   " : "FAIL ") << what << std::endl;
++    if (!condition) ++failures;
++}
++
++Mac mac_of(int i) { return Mac{0x02, 0x11, 0x22, 0x33, 0x44, static_cast<std::uint8_t>(0x0A + i)}; }
++
++struct Air {
++    double loss{};
++    std::mt19937 random{1234};
++    struct Port final : Link {
++        Air *air{};
++        Mac mac{};
++        std::deque<std::pair<Mac, std::string>> queue;
++        void send(const Mac &destination, const std::string &data) override {
++            for (auto &other : air->ports) {
++                if (other.get() == this || (destination != kBroadcastMac && destination != other->mac)) continue;
++                if (std::uniform_real_distribution<>(0.0, 1.0)(air->random) >= air->loss)
++                    other->queue.emplace_back(mac, data);
++            }
++        }
++        std::optional<std::pair<Mac, std::string>> receive() override {
++            if (queue.empty()) return std::nullopt;
++            auto out = std::move(queue.front());
++            queue.pop_front();
++            return out;
++        }
++    };
++    std::vector<std::unique_ptr<Port>> ports;
++    Port &add(int i) {
++        ports.push_back(std::make_unique<Port>());
++        ports.back()->air = this;
++        ports.back()->mac = mac_of(i);
++        return *ports.back();
++    }
++};
++
++void game_mode_in_memory(double loss, int stations) {
++    const std::string label = std::to_string(stations) + " stations, " + std::to_string(static_cast<int>(loss * 100)) + "% lost: ";
++    Air air;
++    air.loss = loss;
++    std::vector<std::unique_ptr<GameMode>> modes;
++    std::vector<Mac> macs;
++    for (int i = 0; i < stations; ++i) {
++        modes.push_back(std::make_unique<GameMode>(air.add(i)));
++        macs.push_back(mac_of(i));
++    }
++    std::uint64_t now = 1000;
++    // The host is not the first in its own list, to check that the order is the list's.
++    std::rotate(macs.begin(), macs.begin() + 1, macs.end());
++    check(modes[0]->host(mac_of(0), macs, 77u, now, 10000), label + "the host starts forming");
++    for (int i = 1; i < stations; ++i) modes[i]->join(mac_of(i), mac_of(0), now, 10000);
++    const auto active = [&] {
++        return std::all_of(modes.begin(), modes.end(), [](const auto &m) { return m->phase() == GameMode::Phase::Active; });
++    };
++    // A player that is already in publishes at once, as the game does.
++    for (int step = 0; step < 600 && !active(); ++step, now += 16)
++        for (auto &m : modes) m->tick(now);
++    check(active(), label + "everyone gets in");
++    check(std::all_of(modes.begin(), modes.end(), [&](const auto &m) { return m->members() == macs; }),
++          label + "everyone has the host's order");
++    // Counters: what a station sees of another never goes back, and the last value arrives.
++    std::vector<std::vector<int>> seen(stations, std::vector<int>(stations, -1));
++    bool monotonic = true;
++    constexpr int kTicks = 300;
++    for (int tick = 0; tick < kTicks + 60; ++tick, now += 16)
++        for (int i = 0; i < stations; ++i) {
++            if (tick < kTicks) modes[i]->publish(std::to_string(i * 1000000 + tick), now);
++            modes[i]->tick(now);
++            for (int j = 0; j < stations; ++j)
++                if (auto got = modes[i]->take(mac_of(j))) {
++                    const int value = std::stoi(got->data);
++                    if (j == i || value / 1000000 != j || value % 1000000 <= seen[i][j]) monotonic = false;
++                    seen[i][j] = value % 1000000;
++                }
++        }
++    bool complete = true;
++    for (int i = 0; i < stations; ++i)
++        for (int j = 0; j < stations; ++j)
++            if (i != j && seen[i][j] != kTicks - 1) complete = false;
++    check(monotonic, label + "snapshots only ever get newer, from the right station");
++    check(complete, label + "the last snapshot arrives everywhere");
++}
++
++void game_mode_failures() {
++    Air air;
++    GameMode host(air.add(0)), late(air.add(1));
++    check(!host.host(mac_of(0), {mac_of(1), mac_of(2)}, 1u, 0, 1000), "a list without the host itself is refused");
++    (void)host.host(mac_of(0), {mac_of(0), mac_of(1), mac_of(2)}, 1u, 0, 1000);
++    late.join(mac_of(1), mac_of(0), 0, 1000);
++    for (std::uint64_t now = 0; now <= 1100; now += 16) { host.tick(now); late.tick(now); }
++    check(host.phase() == GameMode::Phase::Failed && late.phase() == GameMode::Phase::Failed,
++          "with one station missing nobody starts, and both time out");
++    // Data from the match before must not show up in the next one.
++    (void)host.host(mac_of(0), {mac_of(0), mac_of(1)}, 2u, 2000, 5000);
++    late.join(mac_of(1), mac_of(0), 2000, 5000);
++    for (std::uint64_t now = 2000; now <= 3000; now += 16) { host.tick(now); late.tick(now); }
++    late.publish("old", 3000);
++    (void)host.host(mac_of(0), {mac_of(0), mac_of(1)}, 3u, 3001, 5000);
++    for (std::uint64_t now = 3001; now <= 3200; now += 16) host.tick(now);
++    check(!host.take(mac_of(1)), "a packet of the match before is not taken for this one's");
++}
++
++using Events = std::vector<std::pair<std::uint32_t, Mac>>;
++
++void matching_in_memory(double loss) {
++    const std::string label = "matching, " + std::to_string(static_cast<int>(loss * 100)) + "% lost: ";
++    Air air;
++    air.loss = loss;
++    Matching::Config parent_config{Matching::Mode::Parent, 4, 1000, 2000, 5, 500};
++    Matching::Config child_config = parent_config;
++    child_config.mode = Matching::Mode::Child;
++    Matching parent(air.add(0), mac_of(0), parent_config);
++    Matching one(air.add(1), mac_of(1), child_config), two(air.add(2), mac_of(2), child_config);
++    std::uint64_t now = 0;
++    parent.start("hi", now);
++    one.start("", now);
++    two.start("", now);
++    Events pe, e1, e2;
++    bool hello_data = true, accept = true;
++    const auto run = [&](std::uint64_t ms) {
++        for (const std::uint64_t until = now + ms; now < until; now += 16) {
++            parent.tick(now); one.tick(now); two.tick(now);
++            for (auto &n : parent.take_notices()) {
++                pe.push_back({n.event, n.peer});
++                if (n.event == Matching::kRequest) {
++                    if (accept) (void)parent.select(n.peer, "", now);
++                    else (void)parent.cancel(n.peer);
++                }
++            }
++            for (auto &n : one.take_notices()) {
++                e1.push_back({n.event, n.peer});
++                if (n.event == Matching::kHello && n.data != "hi") hello_data = false;
++            }
++            for (auto &n : two.take_notices()) e2.push_back({n.event, n.peer});
++        }
++    };
++    const auto has = [](const Events &e, std::uint32_t event) {
++        return std::any_of(e.begin(), e.end(), [&](const auto &x) { return x.first == event; });
++    };
++    run(4000);
++    check(has(e1, Matching::kHello) && has(e2, Matching::kHello) && hello_data, label + "children hear the parent and its data");
++    check(!has(pe, Matching::kHello), label + "the parent hears no hello from children");
++    check(one.select(mac_of(0), "", now), label + "a child asks to join");
++    run(4000);
++    check(has(pe, Matching::kRequest) && has(pe, Matching::kEstablished), label + "the parent is asked and established");
++    check(has(e1, Matching::kAccept) && has(e1, Matching::kEstablished), label + "the child is accepted and established");
++    (void)two.select(mac_of(0), "", now);
++    run(8000);
++    const std::vector<Mac> all{mac_of(0), mac_of(1), mac_of(2)};
++    check(parent.members() == all && one.members() == all && two.members() == all, label + "all three list the same members");
++    if (loss == 0.0) {
++        pe.clear(); e1.clear(); e2.clear();
++        check(one.cancel(mac_of(0)), label + "a child leaves");
++        run(3000);
++        check(has(pe, Matching::kLeave) && parent.members().size() == 2u, label + "the parent hears it leave");
++        accept = false;
++        (void)one.select(mac_of(0), "", now);
++        run(1000);
++        check(has(e1, Matching::kDeny), label + "a denied child hears so");
++        parent.stop();
++        run(1000);
++        check(has(e2, Matching::kDisconnect) && two.members() == std::vector<Mac>{mac_of(2)}, label + "a parent that stops disconnects its children");
++    } else {
++        pe.clear();
++        air.loss = 1.0;
++        run(20000);
++        check(has(pe, Matching::kTimeout) && parent.members().size() == 1u, label + "silence times the children out");
++    }
++}
++
++// Between processes ------------------------------------------------------------------
++
++struct ClientLink final : Link {
++    int handle{};
++    std::uint16_t port{};
++    explicit ClientLink(std::uint16_t p) : handle(Client::get().pdp_open(p, 65536)), port(p) {}
++    void send(const Mac &destination, const std::string &data) override {
++        Client::get().pdp_send(handle, destination, port, data.data(), data.size());
++    }
++    std::optional<std::pair<Mac, std::string>> receive() override {
++        auto d = Client::get().pdp_receive(handle);
++        if (!d) return std::nullopt;
++        return std::pair{d->source, std::move(d->data)};
++    }
++};
++
++std::uint64_t clock_ms() {
++    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++// The listening side writes to a stream in the moment it accepts it.
++int stream_side(bool listening, std::uint16_t server_port) {
++    Client &client = Client::get();
++    Identity identity;
++    identity.server = "127.0.0.1:" + std::to_string(server_port);
++    identity.nickname = listening ? "L" : "C";
++    identity.mac = mac_of(listening ? 0 : 1);
++    identity.product = "ULUS10156";
++    client.start(identity);
++    client.join("BZone");
++    const std::uint64_t give_up = clock_ms() + 10000u;
++    const auto nap = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
++    while (client.peers().empty()) { if (clock_ms() > give_up) return 1; nap(); }
++    int handle = 0;
++    if (listening) {
++        const int listener = client.ptp_listen(700, 8192, 4);
++        while ((handle = client.ptp_accept(listener)) == 0) { if (clock_ms() > give_up) return 2; nap(); }
++        if (client.ptp_send(handle, "hello", 5) != 5u) return 3;
++        while (client.ptp_info(handle).unsent != 0u) { if (clock_ms() > give_up) return 4; nap(); }
++        std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    } else {
++        handle = client.ptp_open(701, mac_of(0), 700, 8192, 100000, 50);
++        char got[16];
++        std::size_t size = 0;
++        while (size < 5u) {
++            size += client.ptp_receive(handle, got + size, sizeof(got) - size);
++            if (clock_ms() > give_up) return 5;
++            nap();
++        }
++        if (std::string(got, size) != "hello") return 6;
++    }
++    client.shutdown();
++    return 0;
++}
++
++// One player: finds or hosts the lobby, joins, enters game mode and runs a
++// small lockstep game in which each tick needs everyone's input for it.
++int player(int index, int stations, std::uint16_t server_port) {
++    Client &client = Client::get();
++    Identity identity;
++    identity.server = "127.0.0.1:" + std::to_string(server_port);
++    identity.nickname = "P" + std::to_string(index);
++    identity.mac = mac_of(index);
++    identity.product = "ULUS10156";
++    client.start(identity);
++    client.join("BZone");
++    const std::uint64_t give_up = clock_ms() + 30000u;
++    const auto nap = [] { std::this_thread::sleep_for(std::chrono::milliseconds(4)); };
++    while (!client.in_group()) { if (clock_ms() > give_up) return 10; nap(); }
++    std::vector<Mac> members;
++    {
++        ClientLink link(556);
++        Matching::Config config{index == 0 ? Matching::Mode::Parent : Matching::Mode::Child, 4, 200, 2000, 5, 300};
++        Matching matching(link, mac_of(index), config);
++        matching.start("", clock_ms());
++        while (static_cast<int>((members = matching.members()).size()) < stations) {
++            if (clock_ms() > give_up) return 11;
++            matching.tick(clock_ms());
++            for (const auto &n : matching.take_notices())
++                if (n.event == Matching::kRequest || (n.event == Matching::kHello && index != 0))
++                    (void)matching.select(n.peer, "", clock_ms());
++            nap();
++        }
++        for (int i = 0; i < 100; ++i) { matching.tick(clock_ms()); nap(); }
++        client.pdp_close(link.handle);
++    }
++    client.leave();
++    client.join("GAME01");
++    ClientLink link(31000);
++    GameMode mode(link);
++    if (index == 0) (void)mode.host(mac_of(0), members, 4242u, clock_ms(), 10000);
++    else mode.join(mac_of(index), mac_of(0), clock_ms(), 10000);
++    while (mode.phase() == GameMode::Phase::Forming) { mode.tick(clock_ms()); nap(); }
++    if (mode.phase() != GameMode::Phase::Active) return 12;
++    // The slot holds the inputs of the last 8 ticks, so a lost or skipped
++    // snapshot does not stall the game.
++    constexpr int kTicks = 300;
++    std::vector<std::vector<std::uint32_t>> inputs(stations, std::vector<std::uint32_t>(kTicks, 0u));
++    std::vector<int> known(stations, 0);
++    std::mt19937 random(100u + index);
++    std::uint32_t hash = 2166136261u;
++    for (int tick = 0; tick < kTicks; ++tick) {
++        inputs[index][tick] = random();
++        std::string slot;
++        const int first = std::max(0, tick - 7);
++        wire::put32(slot, static_cast<std::uint32_t>(first));
++        for (int t = first; t <= tick; ++t) wire::put32(slot, inputs[index][t]);
++        mode.publish(slot, clock_ms());
++        for (;;) {
++            mode.tick(clock_ms());
++            bool ready = true;
++            for (int s = 0; s < stations; ++s) {
++                if (members[s] == mac_of(index)) continue;
++                const int who = members[s][5] - 0x0A;
++                if (auto got = mode.take(members[s])) {
++                    const int base = static_cast<int>(wire::get32(got->data.data()));
++                    if (base > known[who]) return 13;
++                    for (std::size_t i = 4; i + 4 <= got->data.size(); i += 4) {
++                        const int t = base + static_cast<int>(i / 4) - 1;
++                        inputs[who][t] = wire::get32(got->data.data() + i);
++                        known[who] = std::max(known[who], t + 1);
++                    }
++                }
++                ready = ready && known[who] > tick;
++            }
++            if (ready) break;
++            if (clock_ms() > give_up) return 14;
++            std::this_thread::sleep_for(std::chrono::microseconds(500));
++        }
++        for (int s = 0; s < stations; ++s) hash = (hash ^ inputs[s][tick]) * 16777619u;
++    }
++    const std::uint64_t linger = clock_ms() + 700u; // the others may still need the last ticks
++    while (clock_ms() < linger) { mode.tick(clock_ms()); nap(); }
++    std::cout << "     player " << index << " hash " << std::hex << hash << std::dec << std::endl;
++    client.shutdown();
++    // The exit code carries the hash back: equal codes, equal games.
++    return 64 + static_cast<int>(hash % 61u);
++}
++
++void write_on_accept(const char *self) {
++    Server server;
++    ServerConfig config;
++    config.adhocctl_port = 38590;
++    if (!server.start(config)) return check(false, "port 38590 is free");
++    int codes[2] = {-1, -1};
++    std::thread threads[2];
++    for (int i = 0; i < 2; ++i)
++        threads[i] = std::thread([&, i] {
++            const std::string command = std::string("\"") + self + "\" --stream " + std::to_string(i) + " 38590";
++            codes[i] = std::system(command.c_str());
++        });
++    for (auto &t : threads) t.join();
++    server.stop();
++    check(codes[0] == 0 && codes[1] == 0, "data written in the moment of accepting a stream arrives");
++}
++
++void between_processes(const char *self, int stations) {
++    Server server;
++    std::uint16_t port = 0;
++    for (std::uint16_t candidate = 38600; candidate < 38700 && port == 0; candidate += 2) {
++        ServerConfig config;
++        config.adhocctl_port = candidate;
++        if (server.start(config)) port = candidate;
++    }
++    if (port == 0) return check(false, "a server port is free");
++    std::vector<int> codes(stations, -1);
++    std::vector<std::thread> threads;
++    for (int i = 0; i < stations; ++i)
++        threads.emplace_back([&, i] {
++            const std::string command = std::string("\"") + self + "\" --player " + std::to_string(i) + " " +
++                                        std::to_string(stations) + " " + std::to_string(port);
++            const int status = std::system(command.c_str());
++#if defined(_WIN32)
++            codes[i] = status;
++#else
++            codes[i] = (status >> 8) & 0xFF;
++#endif
++        });
++    for (auto &t : threads) t.join();
++    server.stop();
++    std::string note;
++    for (int code : codes) note += " " + std::to_string(code);
++    check(codes[0] >= 64 && std::all_of(codes.begin(), codes.end(), [&](int c) { return c == codes[0]; }),
++          std::to_string(stations) + " processes meet, enter game mode and stay in step for 300 ticks (codes" + note + ")");
++}
++
++} // namespace
++
++int main(int argc, char **argv) {
++    if (argc == 5 && std::string(argv[1]) == "--player")
++        return player(std::atoi(argv[2]), std::atoi(argv[3]), static_cast<std::uint16_t>(std::atoi(argv[4])));
++    if (argc == 4 && std::string(argv[1]) == "--stream")
++        return stream_side(std::atoi(argv[2]) == 0, static_cast<std::uint16_t>(std::atoi(argv[3])));
++    for (const double loss : {0.0, 0.3})
++        for (const int stations : {2, 4, 6}) game_mode_in_memory(loss, stations);
++    game_mode_failures();
++    matching_in_memory(0.0);
++    matching_in_memory(0.2);
++    write_on_accept(argv[0]);
++    between_processes(argv[0], 2);
++    between_processes(argv[0], 4);
++    std::cout << (failures == 0 ? "all game mode and matching tests passed" : std::to_string(failures) + " failed") << std::endl;
++    return failures == 0 ? 0 : 1;
++}

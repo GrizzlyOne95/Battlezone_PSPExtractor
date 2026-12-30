@@ -1,0 +1,70 @@
+Show frames a game copies into VRAM by DMA (Battlezone's movies)
+
+diff --git a/host/hle/hle_common.hpp b/host/hle/hle_common.hpp
+index 5b0127c..e60985c 100644
+--- a/host/hle/hle_common.hpp
++++ b/host/hle/hle_common.hpp
+@@ -96,6 +96,9 @@ void register_psmf(HleRegistrar &hle);
+ // (hle_media.cpp).
+ void show_cpu_picture_in_vram(Runtime &rt, std::uint32_t address, std::uint32_t width, std::uint32_t height,
+                               std::uint32_t stride, std::uint32_t pixel_mode);
++// A DMA copy into VRAM. If the game then shows that place as its framebuffer,
++// the frame is taken from memory: Battlezone's movie player does this.
++void note_dma_into_vram(std::uint32_t address, std::uint32_t size);
+ void register_net_offline(HleRegistrar &hle);
+ void register_font(HleRegistrar &hle);
+ void register_utility(HleRegistrar &hle, const std::filesystem::path &memory_stick);
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index d983fe6..99c5088 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -84,6 +84,9 @@ struct DisplayState {
+     std::uint32_t framebuffer{};
+     std::uint32_t buffer_width{};
+     std::uint32_t pixel_format{};
++    // The last DMA copy into VRAM since a frame was shown.
++    std::uint32_t copied_to{};
++    std::uint32_t copied_bytes{};
+ };
+ 
+ struct GeCallback {
+@@ -291,9 +294,12 @@ void present_frame(Runtime &rt) {
+     // written by the CPU (the movie player's sceJpegCsc) and has to be shown
+     // from memory.
+     constexpr std::uint32_t kPixelFormat8888 = 3u;
+-    const DisplayState &display = media().display;
+-    if ((address & 0x1F000000u) != kEdramBase && display.pixel_format == kPixelFormat8888) {
+-        const std::size_t bytes = static_cast<std::size_t>(display.buffer_width) * display.height * 4u;
++    DisplayState &display = media().display;
++    const std::size_t bytes = static_cast<std::size_t>(display.buffer_width) * display.height * 4u;
++    const bool copied = display.copied_bytes != 0u && display.copied_bytes >= bytes &&
++                        (display.copied_to & 0x1FFFFFFFu) == (address & 0x1FFFFFFFu);
++    display.copied_bytes = 0u;
++    if (((address & 0x1F000000u) != kEdramBase || copied) && display.pixel_format == kPixelFormat8888) {
+         renderer.upload_frame(address, rt.memory().raw_pointer(address, bytes), display.width, display.height,
+                               display.buffer_width);
+     }
+@@ -1119,6 +1125,11 @@ void initialize_renderer() {
+ // renderer keeps each framebuffer on the GPU, so the pixels go to that
+ // framebuffer's target, and what the GE draws afterwards (subtitles) lands
+ // on top. 32-bit pixels only. <prefix>_NO_VRAM_UPLOAD turns it off.
++void note_dma_into_vram(std::uint32_t address, std::uint32_t size) {
++    media().display.copied_to = address;
++    media().display.copied_bytes = size;
++}
++
+ void show_cpu_picture_in_vram(Runtime &rt, std::uint32_t address, std::uint32_t width, std::uint32_t height,
+                               std::uint32_t stride, std::uint32_t pixel_mode) {
+ #if defined(PORTABLEKIT_HAS_RENDERER)
+diff --git a/host/hle/hle_sysmem.cpp b/host/hle/hle_sysmem.cpp
+index 6fe5a1e..5db7e8a 100644
+--- a/host/hle/hle_sysmem.cpp
++++ b/host/hle/hle_sysmem.cpp
+@@ -157,6 +157,7 @@ void register_sysmem(HleRegistrar &hle) {
+         } else {
+             for (std::uint32_t i = size; i-- > 0u;) rt.memory().store8(destination + i, rt.memory().load8(source + i));
+         }
++        if (in_vram(destination)) note_dma_into_vram(destination, size);
+         kernel().finish(ctx, 0u);
+     });
+ }

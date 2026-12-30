@@ -1,0 +1,32 @@
+// Functions of BOOT.BIN the host can step into, by code-map address. With a
+// body in game/ it can be replaced; without one it is only a point the
+// tests can stub. tools/hook_units.py puts the matching check in the
+// recompiled code; run it again after adding a line.
+BZ_FUNCTION(0x98808, Vehicle_addComboHit)
+BZ_FUNCTION(0x99be8, Vehicle_takeDamage)
+BZ_FUNCTION(0x13661c, contactImpulse)
+BZ_POINT(0x98ea0, Vehicle_setShield)
+BZ_POINT(0x9861c, Vehicle_AudioPFX)
+BZ_POINT(0x7d814, Model_flash)
+BZ_POINT(0x7afd8, Model_setWear)
+BZ_POINT(0x99ad4, Vehicle_hitEffect)
+BZ_POINT(0x99b6c, Vehicle_hitEffectAt)
+BZ_POINT(0x4c750, hud_showHit)
+BZ_POINT(0x99e5c, a_virtual_function) // only for the tests, as an entry of an object table
+BZ_FUNCTION(0x94da0, HoverTank_hover)
+BZ_FUNCTION(0x954a0, HoverTank_drive)
+BZ_FUNCTION(0x900b0, HoverTank_stopNitro)
+BZ_POINT(0x90018, HoverTank_nitroSound)
+BZ_POINT(0x943b8, HoverTank_takeDamage)
+BZ_POINT(0x4c748, hud_showNitro)
+BZ_POINT(0xe0f84, Body_getVelocity)
+BZ_POINT(0xe1080, Body_getSpin)
+BZ_POINT(0xdfa68, Body_setVelocity)
+BZ_POINT(0xdfb44, Body_setSpin)
+BZ_POINT(0xe11bc, Body_addImpulse)
+BZ_POINT(0x1df614, World_castRay)
+BZ_POINT(0x151f08, Geometry_userDataCount)
+BZ_POINT(0x151f2c, Geometry_userData)
+BZ_POINT(0x1522b8, UserData_name)
+BZ_POINT(0x1522d0, UserData_getInt)
+BZ_POINT(0x20c870, printf_)
