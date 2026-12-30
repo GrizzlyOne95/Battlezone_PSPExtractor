@@ -1,0 +1,4 @@
+# Kept as they are: patches must apply, and cmd.exe needs CRLF in batch files.
+*.patch -text
+windows/* -text
+*.sh text eol=lf

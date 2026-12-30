@@ -69,6 +69,12 @@ python reverse_engineering\port\validation\damage_traces.py
 python reverse_engineering\port\validation\contact_traces.py
 ```
 
+### Native port
+`reverse_engineering/native/` builds the game as a native Linux or Windows program by recompiling the
+code on your own disc with [PortableKit](https://github.com/TeamGDB/PortableKit). The steps are in
+[its readme](reverse_engineering/native/README.md). It needs your own disc, and what you
+build from it is for your own use.
+
 ## Game Files
 This repository doesn't include the game's executables, level data or data tables. Supply your own copy of the game.
 `.gitignore` covers the usual PSP disc and firmware file types, so local copies stay local.

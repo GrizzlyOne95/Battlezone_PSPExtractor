@@ -42,3 +42,8 @@ ffprobe.exe
 PSP_GAME/
 pspjsons*
 port_tables.json
+*.[eE][lL][fF]
+
+# C++ recompiled from the game (reverse_engineering/native)
+generated_unit_*.cpp
+generated_registry.cpp

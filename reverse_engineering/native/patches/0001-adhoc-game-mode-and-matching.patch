@@ -1,0 +1,1247 @@
+Add ad hoc game mode, matching and sceUmdGetDiscInfo
+
+diff --git a/cmake/PortableKit.cmake b/cmake/PortableKit.cmake
+index 90147fb..039244e 100644
+--- a/cmake/PortableKit.cmake
++++ b/cmake/PortableKit.cmake
+@@ -70,10 +70,13 @@ set(PORTABLEKIT_HOST_SOURCES
+     host/hle/hle_utility.cpp
+     host/hle/hle_savedata.cpp
+     host/hle/hle_adhoc.cpp
++    host/hle/hle_adhoc_game.cpp
+     host/hle/hle_extensions.cpp
+     host/hle/hle_extension_host.cpp
+     host/extension_keys.cpp
+     host/adhoc/client.cpp
++    host/adhoc/game_mode.cpp
++    host/adhoc/matching.cpp
+     host/adhoc/discovery.cpp
+     host/adhoc/host.cpp
+     host/adhoc/server.cpp
+diff --git a/configs/nids.csv b/configs/nids.csv
+index 5c32ea3..42972ad 100644
+--- a/configs/nids.csv
++++ b/configs/nids.csv
+@@ -566,3 +566,19 @@ sceNetResolver,0x244172AF,sceNetResolverCreate
+ sceNetResolver,0x224C5F44,sceNetResolverStartNtoA
+ scePspNpDrm_user,0xA1336091,sceNpDrmSetLicenseeKey
+ scePspNpDrm_user,0x08D98894,sceNpDrmEdataSetupKey
++sceNetAdhocctl,0xA5C055CE,sceNetAdhocctlCreateEnterGameMode
++sceNetAdhocctl,0x1FF89745,sceNetAdhocctlJoinEnterGameMode
++sceNetAdhocctl,0xCF8E084D,sceNetAdhocctlExitGameMode
++sceNetAdhocctl,0x5A014CE0,sceNetAdhocctlGetGameModeInfo
++sceNet,0xD27961C9,sceNetEtherStrton
++sceNetAdhoc,0x7F75C338,sceNetAdhocGameModeCreateMaster
++sceNetAdhoc,0x98C204C8,sceNetAdhocGameModeUpdateMaster
++sceNetAdhoc,0xA0229362,sceNetAdhocGameModeDeleteMaster
++sceNetAdhoc,0x3278AB0C,sceNetAdhocGameModeCreateReplica
++sceNetAdhoc,0xFA324B4E,sceNetAdhocGameModeUpdateReplica
++sceNetAdhoc,0x0B2228E9,sceNetAdhocGameModeDeleteReplica
++sceNetAdhocMatching,0xC58BCD9E,sceNetAdhocMatchingGetMembers
++sceUmdUser,0x340B7686,sceUmdGetDiscInfo
++scePsmf,0x7491C438,scePsmfGetNumberOfEPentries
++sceAtrac3plus,0xD6A5F2F7,sceAtracGetMaxSample
++LoadExecForUser,0xBD2F1094,sceKernelLoadExec
+diff --git a/host/adhoc/game_mode.cpp b/host/adhoc/game_mode.cpp
+new file mode 100644
+index 0000000..d6a4ee5
+--- /dev/null
++++ b/host/adhoc/game_mode.cpp
+@@ -0,0 +1,149 @@
++#include "adhoc/game_mode.hpp"
++
++#include <algorithm>
++
++namespace portablekit::adhoc {
++namespace {
++
++constexpr std::string_view kMagic = "PKGM";
++enum Type : std::uint8_t { kRoster = 1, kAck = 2, kStart = 3, kData = 4 };
++constexpr std::size_t kHeader = 4u + 1u + 4u; // magic, type, nonce
++constexpr std::uint64_t kFormingIntervalMs = 100u;
++constexpr std::uint64_t kResendMs = 50u;
++
++std::string packet(Type type, std::uint32_t nonce) {
++    std::string out(kMagic);
++    wire::put8(out, type);
++    wire::put32(out, nonce);
++    return out;
++}
++
++} // namespace
++
++bool GameMode::host(const Mac &self, std::vector<Mac> members, std::uint32_t nonce, std::uint64_t now_ms,
++                    std::uint64_t timeout_ms) {
++    if (members.empty() || members.size() > kMaxStations) return false;
++    if (std::find(members.begin(), members.end(), self) == members.end()) return false;
++    leave();
++    self_ = host_ = self;
++    hosting_ = true;
++    members_ = std::move(members);
++    for (const Mac &mac : members_) stations_[mac].acked = mac == self;
++    nonce_ = nonce;
++    phase_ = Phase::Forming;
++    deadline_ms_ = now_ms + timeout_ms;
++    next_send_ms_ = now_ms;
++    return true;
++}
++
++void GameMode::join(const Mac &self, const Mac &host, std::uint64_t now_ms, std::uint64_t timeout_ms) {
++    leave();
++    self_ = self;
++    host_ = host;
++    phase_ = Phase::Forming;
++    deadline_ms_ = now_ms + timeout_ms;
++    next_send_ms_ = now_ms;
++}
++
++void GameMode::leave() {
++    phase_ = Phase::Idle;
++    hosting_ = false;
++    members_.clear();
++    stations_.clear();
++    nonce_ = 0u;
++    sequence_ = 0u;
++    master_.reset();
++}
++
++void GameMode::handle(const Mac &from, const std::string &data, std::uint64_t now_ms) {
++    if (data.size() < kHeader || std::string_view(data).substr(0, kMagic.size()) != kMagic || from == self_) return;
++    const auto type = static_cast<std::uint8_t>(data[4]);
++    const std::uint32_t nonce = wire::get32(data.data() + 5);
++    if (type == kRoster) {
++        if (hosting_ || phase_ != Phase::Forming || from != host_ || data.size() < kHeader + 1u) return;
++        const std::size_t count = static_cast<std::uint8_t>(data[kHeader]);
++        if (count > kMaxStations || data.size() != kHeader + 1u + count * 6u) return;
++        std::vector<Mac> members;
++        for (std::size_t i = 0; i < count; ++i) members.push_back(wire::get_mac(data.data() + kHeader + 1u + i * 6u));
++        if (std::find(members.begin(), members.end(), self_) == members.end()) return;
++        if (nonce != nonce_ || members != members_) {
++            members_ = std::move(members);
++            nonce_ = nonce;
++            stations_.clear();
++            for (const Mac &mac : members_) stations_[mac];
++        }
++        link_.send(host_, packet(kAck, nonce_));
++        return;
++    }
++    const auto station = stations_.find(from);
++    if (station == stations_.end() || nonce != nonce_) return;
++    switch (type) {
++    case kAck:
++        if (!hosting_) return;
++        station->second.acked = true;
++        // It asks because it missed the start.
++        if (phase_ == Phase::Active) link_.send(from, packet(kStart, nonce_));
++        return;
++    case kStart:
++        if (from == host_ && phase_ == Phase::Forming) phase_ = Phase::Active;
++        return;
++    case kData: {
++        if (data.size() < kHeader + 4u) return;
++        // Someone already plays, so the host has started the group.
++        if (!hosting_ && phase_ == Phase::Forming) phase_ = Phase::Active;
++        const std::uint32_t sequence = wire::get32(data.data() + kHeader);
++        if (static_cast<std::int32_t>(sequence - station->second.sequence) <= 0) return;
++        station->second.sequence = sequence;
++        station->second.fresh = Snapshot{data.substr(kHeader + 4u), now_ms};
++        return;
++    }
++    default: return;
++    }
++}
++
++void GameMode::send_data(std::uint64_t now_ms) {
++    std::string out = packet(kData, nonce_);
++    wire::put32(out, sequence_);
++    out += *master_;
++    link_.send(kBroadcastMac, out);
++    master_sent_ms_ = now_ms;
++}
++
++void GameMode::tick(std::uint64_t now_ms) {
++    while (auto received = link_.receive())
++        if (phase_ != Phase::Idle) handle(received->first, received->second, now_ms);
++    if (phase_ == Phase::Forming) {
++        if (hosting_ && std::all_of(stations_.begin(), stations_.end(), [](const auto &s) { return s.second.acked; })) {
++            phase_ = Phase::Active;
++            link_.send(kBroadcastMac, packet(kStart, nonce_));
++        } else if (now_ms >= deadline_ms_) {
++            phase_ = Phase::Failed;
++        } else if (now_ms >= next_send_ms_) {
++            next_send_ms_ = now_ms + kFormingIntervalMs;
++            if (hosting_) {
++                std::string out = packet(kRoster, nonce_);
++                wire::put8(out, static_cast<std::uint8_t>(members_.size()));
++                for (const Mac &mac : members_) wire::put_mac(out, mac);
++                link_.send(kBroadcastMac, out);
++            } else if (!members_.empty()) {
++                link_.send(host_, packet(kAck, nonce_));
++            }
++        }
++    }
++    if (phase_ == Phase::Active && master_ && now_ms >= master_sent_ms_ + kResendMs) send_data(now_ms);
++}
++
++void GameMode::publish(std::string data, std::uint64_t now_ms) {
++    if (phase_ != Phase::Active) return;
++    master_ = std::move(data);
++    ++sequence_;
++    send_data(now_ms);
++}
++
++std::optional<GameMode::Snapshot> GameMode::take(const Mac &station) {
++    const auto found = stations_.find(station);
++    if (found == stations_.end()) return std::nullopt;
++    return std::exchange(found->second.fresh, std::nullopt);
++}
++
++} // namespace portablekit::adhoc
+diff --git a/host/adhoc/game_mode.hpp b/host/adhoc/game_mode.hpp
+new file mode 100644
+index 0000000..bed5560
+--- /dev/null
++++ b/host/adhoc/game_mode.hpp
+@@ -0,0 +1,81 @@
++#pragma once
++
++// Ad hoc "game mode": every station of a fixed list owns one block of memory
++// (its master) and sees the latest copy of everyone else's (the replicas).
++//
++// The wire format is this project's own, carried in datagrams, so all players
++// have to run a build that has it; it does not talk to a PSP or to PPSSPP.
++//
++//   Roster  host to all, repeated    nonce, count, macs   who is in, in order
++//   Ack     station to host          nonce                has the roster
++//   Start   host to all              nonce                everyone has it
++//   Data    station to all           nonce, seq, bytes    a master's contents
++//
++// The nonce names one forming of the group, so packets of the match before do
++// not leak into the next. Lost packets are covered: Roster and Ack repeat until
++// answered, a late Ack is answered with Start, Data from a member means the
++// group has started, and a master is sent again while the game does not
++// change it. Copies are snapshots: only the newest one counts.
++#include "adhoc/link.hpp"
++
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace portablekit::adhoc {
++
++class GameMode {
++public:
++    enum class Phase { Idle, Forming, Active, Failed };
++    static constexpr std::size_t kMaxStations = 16u;
++
++    explicit GameMode(Link &link) : link_(link) {}
++
++    // Forms a group of `members`, which includes `self`. False for a list
++    // that is empty, too long, or without `self`.
++    bool host(const Mac &self, std::vector<Mac> members, std::uint32_t nonce, std::uint64_t now_ms,
++              std::uint64_t timeout_ms);
++    void join(const Mac &self, const Mac &host, std::uint64_t now_ms, std::uint64_t timeout_ms);
++    void leave();
++    // Handles what arrived and sends what is due.
++    void tick(std::uint64_t now_ms);
++
++    [[nodiscard]] Phase phase() const noexcept { return phase_; }
++    // In the host's order, once the roster is known.
++    [[nodiscard]] const std::vector<Mac> &members() const noexcept { return members_; }
++
++    // Replaces this station's master and sends it now.
++    void publish(std::string data, std::uint64_t now_ms);
++    struct Snapshot {
++        std::string data;
++        std::uint64_t received_ms{};
++    };
++    // The newest copy from `station`, once; nothing until a newer one comes.
++    [[nodiscard]] std::optional<Snapshot> take(const Mac &station);
++
++private:
++    struct Station {
++        bool acked{};
++        std::uint32_t sequence{};
++        std::optional<Snapshot> fresh;
++    };
++    void handle(const Mac &from, const std::string &packet, std::uint64_t now_ms);
++    void send_data(std::uint64_t now_ms);
++
++    Link &link_;
++    Phase phase_{Phase::Idle};
++    bool hosting_{};
++    Mac self_{};
++    Mac host_{};
++    std::vector<Mac> members_;
++    std::map<Mac, Station> stations_;
++    std::uint32_t nonce_{};
++    std::uint64_t deadline_ms_{};
++    std::uint64_t next_send_ms_{};
++    std::uint32_t sequence_{};
++    std::optional<std::string> master_;
++    std::uint64_t master_sent_ms_{};
++};
++
++} // namespace portablekit::adhoc
+diff --git a/host/adhoc/link.hpp b/host/adhoc/link.hpp
+new file mode 100644
+index 0000000..2bbeb29
+--- /dev/null
++++ b/host/adhoc/link.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++
++// What game mode and matching need from the ad hoc network: datagrams on one
++// port to the members of the group. hle_adhoc_game.cpp backs it with the
++// client; the tests also back it with memory, to lose packets on purpose.
++#include "adhoc/protocol.hpp"
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <utility>
++
++namespace portablekit::adhoc {
++
++class Link {
++public:
++    virtual ~Link() = default;
++    // To every member of the group for kBroadcastMac. May be lost.
++    virtual void send(const Mac &destination, const std::string &data) = 0;
++    [[nodiscard]] virtual std::optional<std::pair<Mac, std::string>> receive() = 0;
++};
++
++} // namespace portablekit::adhoc
+diff --git a/host/adhoc/matching.cpp b/host/adhoc/matching.cpp
+new file mode 100644
+index 0000000..3421ab6
+--- /dev/null
++++ b/host/adhoc/matching.cpp
+@@ -0,0 +1,210 @@
++#include "adhoc/matching.hpp"
++
++#include <algorithm>
++
++namespace portablekit::adhoc {
++namespace {
++
++constexpr std::string_view kMagic = "PKMT";
++enum Type : std::uint8_t {
++    kMsgHello = 1, kMsgJoin, kMsgAccept, kMsgConfirm, kMsgDeny, kMsgWithdraw, kMsgLeave, kMsgBye, kMsgPing, kMsgMembers,
++};
++
++std::string packet(Type type, std::string_view data = {}) {
++    std::string out(kMagic);
++    wire::put8(out, type);
++    out += data;
++    return out;
++}
++
++} // namespace
++
++void Matching::start(std::string hello_data, std::uint64_t now_ms) {
++    hello_ = std::move(hello_data);
++    running_ = true;
++    next_hello_ms_ = next_ping_ms_ = now_ms;
++}
++
++void Matching::stop() {
++    if (running_) link_.send(kBroadcastMac, packet(kMsgBye));
++    running_ = false;
++    peers_.clear();
++    siblings_.clear();
++    notices_.clear();
++}
++
++std::vector<Mac> Matching::joined() const {
++    std::vector<Mac> out;
++    for (const auto &[mac, peer] : peers_)
++        if (peer.state == State::Joined) out.push_back(mac);
++    return out;
++}
++
++std::vector<Mac> Matching::members() const {
++    if (config_.mode == Mode::Child) {
++        if (joined().empty()) return {self_};
++        if (!siblings_.empty()) return siblings_;
++        std::vector<Mac> out = joined();
++        out.push_back(self_);
++        return out;
++    }
++    std::vector<Mac> out{self_};
++    for (const Mac &mac : joined()) out.push_back(mac);
++    return out;
++}
++
++void Matching::send_members() {
++    if (config_.mode != Mode::Parent) return;
++    std::string data;
++    for (const Mac &mac : members()) wire::put_mac(data, mac);
++    for (const Mac &mac : joined()) link_.send(mac, packet(kMsgMembers, data));
++}
++
++bool Matching::select(const Mac &peer, std::string data, std::uint64_t now_ms) {
++    const auto found = peers_.find(peer);
++    if (!running_ || found == peers_.end()) return false;
++    Peer &p = found->second;
++    if (p.state == State::Asked) {
++        if (joined().size() + 1u >= config_.max_members) return false;
++        p.state = State::Accepting;
++    } else if (p.state == State::Seen && config_.mode != Mode::Parent) {
++        if (!joined().empty()) return false;
++        p.state = State::Asking;
++    } else {
++        return false;
++    }
++    p.data = std::move(data);
++    p.tries = 0u;
++    p.next_ms = now_ms;
++    return true;
++}
++
++bool Matching::cancel(const Mac &peer) {
++    const auto found = peers_.find(peer);
++    if (!running_ || found == peers_.end()) return false;
++    const State state = std::exchange(found->second.state, State::Seen);
++    switch (state) {
++    case State::Asked:
++    case State::Accepting: link_.send(peer, packet(kMsgDeny)); break;
++    case State::Asking: link_.send(peer, packet(kMsgWithdraw)); break;
++    case State::Joined:
++        link_.send(peer, packet(kMsgLeave));
++        siblings_.clear();
++        send_members();
++        break;
++    case State::Seen: break;
++    }
++    return true;
++}
++
++void Matching::handle(const Mac &from, const std::string &data, std::uint64_t now_ms) {
++    if (data.size() < kMagic.size() + 1u || std::string_view(data).substr(0, kMagic.size()) != kMagic || from == self_)
++        return;
++    const auto type = static_cast<std::uint8_t>(data[kMagic.size()]);
++    std::string body = data.substr(kMagic.size() + 1u);
++    if (type == kMsgHello || type == kMsgJoin) peers_[from];
++    const auto found = peers_.find(from);
++    if (found == peers_.end()) return;
++    Peer &peer = found->second;
++    peer.heard_ms = now_ms;
++    const auto drop = [&](Event event) {
++        const bool was_joined = peer.state == State::Joined;
++        peer.state = State::Seen;
++        notify(event, from);
++        if (was_joined) {
++            siblings_.clear();
++            send_members();
++        }
++    };
++    switch (type) {
++    case kMsgHello:
++        // The parent still announces itself, so it does not count this
++        // station as joined.
++        if (config_.mode != Mode::Parent && peer.state != State::Joined) notify(kHello, from, std::move(body));
++        break;
++    case kMsgJoin:
++        if (config_.mode == Mode::Child) break;
++        if (peer.state == State::Joined || peer.state == State::Accepting) {
++            peer.next_ms = now_ms; // the answer was lost: send it again
++            if (peer.state == State::Joined) link_.send(from, packet(kMsgAccept, peer.data));
++        } else if (joined().size() + 1u >= config_.max_members) {
++            link_.send(from, packet(kMsgDeny));
++        } else if (peer.state != State::Asked) {
++            peer.state = State::Asked;
++            notify(kRequest, from, std::move(body));
++        }
++        break;
++    case kMsgAccept:
++        if (peer.state == State::Asking) {
++            peer.state = State::Joined;
++            notify(kAccept, from, std::move(body));
++            notify(kEstablished, from);
++        }
++        if (peer.state == State::Joined) link_.send(from, packet(kMsgConfirm));
++        break;
++    case kMsgConfirm:
++        if (peer.state != State::Accepting) break;
++        peer.state = State::Joined;
++        notify(kEstablished, from);
++        send_members();
++        break;
++    case kMsgDeny:
++        if (peer.state == State::Asking) drop(kDeny);
++        break;
++    case kMsgWithdraw:
++        if (peer.state == State::Asked || peer.state == State::Accepting) drop(kCancel);
++        break;
++    case kMsgLeave:
++        if (peer.state == State::Joined) drop(kLeave);
++        break;
++    case kMsgBye:
++        // Also for a parent this station only saw: it stopped hosting.
++        drop(kDisconnect);
++        peers_.erase(from);
++        break;
++    case kMsgMembers:
++        if (config_.mode != Mode::Child || peer.state != State::Joined || body.size() % 6u != 0u) break;
++        siblings_.clear();
++        for (std::size_t i = 0; i < body.size(); i += 6u) siblings_.push_back(wire::get_mac(body.data() + i));
++        break;
++    default: break;
++    }
++}
++
++void Matching::tick(std::uint64_t now_ms) {
++    while (auto received = link_.receive())
++        if (running_) handle(received->first, received->second, now_ms);
++    if (!running_) return;
++    if (config_.mode != Mode::Child && now_ms >= next_hello_ms_) {
++        next_hello_ms_ = now_ms + config_.hello_ms;
++        if (joined().size() + 1u < config_.max_members) link_.send(kBroadcastMac, packet(kMsgHello, hello_));
++    }
++    if (now_ms >= next_ping_ms_) {
++        next_ping_ms_ = now_ms + config_.keepalive_ms;
++        for (const Mac &mac : joined()) link_.send(mac, packet(kMsgPing));
++        send_members();
++    }
++    const std::uint64_t silence_ms = config_.keepalive_ms * (config_.retries + 1u);
++    for (auto it = peers_.begin(); it != peers_.end();) {
++        auto &[mac, peer] = *it;
++        const bool waiting = peer.state == State::Asking || peer.state == State::Accepting;
++        if (waiting && now_ms >= peer.next_ms) {
++            if (peer.tries++ > config_.retries) {
++                peer.state = State::Seen;
++                notify(kTimeout, mac);
++            } else {
++                peer.next_ms = now_ms + config_.resend_ms;
++                link_.send(mac, packet(peer.state == State::Asking ? kMsgJoin : kMsgAccept, peer.data));
++            }
++        } else if (peer.state == State::Joined && now_ms > peer.heard_ms + silence_ms) {
++            notify(kTimeout, mac);
++            it = peers_.erase(it);
++            siblings_.clear();
++            send_members();
++            continue;
++        }
++        ++it;
++    }
++}
++
++} // namespace portablekit::adhoc
+diff --git a/host/adhoc/matching.hpp b/host/adhoc/matching.hpp
+new file mode 100644
+index 0000000..4b657ab
+--- /dev/null
++++ b/host/adhoc/matching.hpp
+@@ -0,0 +1,81 @@
++#pragma once
++
++// sceNetAdhocMatching's lobby: parents announce themselves, children ask to
++// join, parents accept or deny, and everyone keeps the member list.
++//
++// Like game_mode.hpp, the wire format is this project's own: a type byte
++// behind a magic, with the game's optional data behind Hello, Join and Accept.
++#include "adhoc/link.hpp"
++
++#include <deque>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace portablekit::adhoc {
++
++class Matching {
++public:
++    enum class Mode : std::uint32_t { Parent = 1, Child = 2, PeerToPeer = 3 };
++    // The numbers the game's handler gets.
++    enum Event : std::uint32_t {
++        kHello = 1, kRequest = 2, kLeave = 3, kDeny = 4, kCancel = 5, kAccept = 6,
++        kEstablished = 7, kTimeout = 8, kError = 9, kDisconnect = 10,
++    };
++    struct Notice {
++        Event event{};
++        Mac peer{};
++        std::string data;
++    };
++    struct Config {
++        Mode mode{Mode::Child};
++        std::size_t max_members{2}; // with this station
++        std::uint64_t hello_ms{1000};
++        std::uint64_t keepalive_ms{2000};
++        std::uint32_t retries{5};
++        std::uint64_t resend_ms{500};
++    };
++
++    Matching(Link &link, const Mac &self, const Config &config) : link_(link), self_(self), config_(config) {}
++
++    void start(std::string hello_data, std::uint64_t now_ms);
++    void stop();
++    [[nodiscard]] bool running() const noexcept { return running_; }
++    void tick(std::uint64_t now_ms);
++
++    // Asks to join a parent, or accepts a child that asked. False when there
++    // is nothing to select: an unknown station, no room, or already joined.
++    bool select(const Mac &peer, std::string data, std::uint64_t now_ms);
++    // Denies, withdraws or ends it, whatever stands between the two.
++    bool cancel(const Mac &peer);
++    // The parent first, then the children. Only this station until it joined.
++    [[nodiscard]] std::vector<Mac> members() const;
++    [[nodiscard]] std::deque<Notice> take_notices() { return std::exchange(notices_, {}); }
++
++private:
++    enum class State { Seen, Asking, Asked, Accepting, Joined };
++    struct Peer {
++        State state{State::Seen};
++        std::string data;
++        std::uint64_t heard_ms{};
++        std::uint64_t next_ms{};
++        std::uint32_t tries{};
++    };
++    void handle(const Mac &from, const std::string &packet, std::uint64_t now_ms);
++    void notify(Event event, const Mac &peer, std::string data = {}) { notices_.push_back({event, peer, std::move(data)}); }
++    [[nodiscard]] std::vector<Mac> joined() const;
++    void send_members();
++
++    Link &link_;
++    Mac self_;
++    Config config_;
++    bool running_{};
++    std::string hello_;
++    std::uint64_t next_hello_ms_{};
++    std::uint64_t next_ping_ms_{};
++    std::map<Mac, Peer> peers_;
++    std::vector<Mac> siblings_; // the parent's list, as a child sees it
++    std::deque<Notice> notices_;
++};
++
++} // namespace portablekit::adhoc
+diff --git a/host/hle/hle_adhoc.cpp b/host/hle/hle_adhoc.cpp
+index fcc7fc2..8c2f491 100644
+--- a/host/hle/hle_adhoc.cpp
++++ b/host/hle/hle_adhoc.cpp
+@@ -16,6 +16,7 @@
+ // <prefix>_TRACE_ADHOC=1 logs every call with its arguments and result, and
+ // every packet header the client sends or receives.
+ #include "../profile.hpp"
++#include "hle_adhoc_game.hpp"
+ #include "hle_common.hpp"
+ 
+ #include "adhoc/client.hpp"
+@@ -268,7 +269,11 @@ void finish_netconf(std::uint32_t result) {
+ 
+ // Moves the client's events to the game: handler calls and the dialog.
+ void pump_events() {
++    adhoc_game::pump();
+     for (const adhoc::CtlEvent event : Client::get().take_events()) {
++        // Entering game mode joins a group, but the game hears of it as the
++        // game mode event, once everyone is in.
++        if (event == adhoc::CtlEvent::Connected && adhoc_game::in_game_mode()) continue;
+         switch (event) {
+         case adhoc::CtlEvent::Connected:
+             notify_handlers(kEventConnect, 0u);
+@@ -315,6 +320,16 @@ void register_net(HleRegistrar &hle) {
+         log_once("adhoc-discover-suspend", "[adhoc] sceNetAdhocDiscoverRequestSuspend (UNVERIFIED: no game traced yet)");
+         kernel().finish(ctx, 0u);
+     });
++    // sceNetEtherStrton(const char *, mac *out): the reverse. Battlezone
++    // (ULUS10156) keeps its stations' addresses as text.
++    hle.add("sceNet", "sceNetEtherStrton", [](Runtime &rt, AllegrexContext &ctx) {
++        if (arg(ctx, 0) == 0u || arg(ctx, 1) == 0u) return done(ctx, "sceNetEtherStrton", 2, err::kInvalidArg);
++        const std::string text = read_cstring(rt.memory(), arg(ctx, 0), 18u);
++        const auto mac = parse_mac(text);
++        if (!mac) return done(ctx, "sceNetEtherStrton", 2, err::kInvalidArg, text);
++        write_mac(rt.memory(), arg(ctx, 1), *mac);
++        done(ctx, "sceNetEtherStrton", 2, 0u, text);
++    });
+     // sceNetEtherNtostr(const mac *, char *out): "xx:xx:xx:xx:xx:xx".
+     hle.add("sceNet", "sceNetEtherNtostr", [](Runtime &rt, AllegrexContext &ctx) {
+         auto &memory = rt.memory();
+@@ -355,6 +370,7 @@ void register_adhocctl(HleRegistrar &hle) {
+     });
+     hle.add("sceNetAdhocctl", "sceNetAdhocctlTerm", [](Runtime &, AllegrexContext &ctx) {
+         State &s = state();
++        adhoc_game::reset_game_mode();
+         if (s.ctl_initialized) Client::get().stop();
+         s.ctl_initialized = false;
+         s.handlers.clear();
+@@ -411,6 +427,15 @@ void register_adhocctl(HleRegistrar &hle) {
+         if (was_connected) notify_handlers(kEventDisconnect, 0u);
+         done(ctx, "sceNetAdhocctlDisconnect", 0, 0u);
+     });
++    // sceNetAdhocctlGetState(int *state): 0 disconnected, 1 connected, 2
++    // scanning, 3 game mode.
++    hle.add("sceNetAdhocctl", "sceNetAdhocctlGetState", [](Runtime &rt, AllegrexContext &ctx) {
++        if (!state().ctl_initialized) return done(ctx, "sceNetAdhocctlGetState", 1, err::kCtlNotInitialized);
++        if (arg(ctx, 0) == 0u) return done(ctx, "sceNetAdhocctlGetState", 1, err::kCtlInvalidArg);
++        const std::uint32_t value = adhoc_game::in_game_mode() ? 3u : Client::get().in_group() ? 1u : 0u;
++        rt.memory().store32(arg(ctx, 0), value);
++        done(ctx, "sceNetAdhocctlGetState", 1, 0u, std::to_string(value));
++    });
+     // Joining a group directly, without the netconf dialog: Create names a
+     // group to host, Connect a group to join or host, Join an entry of the
+     // scan results (SceNetAdhocctlScanInfo, the group name at +8). The relay
+@@ -986,6 +1011,17 @@ void register_adhoc(HleRegistrar &hle) {
+     register_ptp(hle);
+     register_discover(hle);
+     register_netconf(hle);
++    adhoc_game::Host host;
++    host.own_mac = own_mac;
++    host.notify = notify_handlers;
++    host.ctl_initialized = [] { return state().ctl_initialized; };
++    host.join = [](const std::string &group) {
++        if (!settings::current().adhoc || adhoc_server_address().empty()) return false;
++        start_client();
++        Client::get().join(group);
++        return true;
++    };
++    adhoc_game::register_all(hle, host);
+ }
+ 
+ } // namespace portablekit
+diff --git a/host/hle/hle_adhoc_game.cpp b/host/hle/hle_adhoc_game.cpp
+new file mode 100644
+index 0000000..56a9f02
+--- /dev/null
++++ b/host/hle/hle_adhoc_game.cpp
+@@ -0,0 +1,486 @@
++// sceNetAdhocctl's game mode calls, sceNetAdhocGameMode* and
++// sceNetAdhocMatching*, over the ad hoc client. Battlezone (ULUS10156) finds
++// players with matching and plays its matches in game mode.
++//
++// The protocols are adhoc/game_mode.hpp and adhoc/matching.hpp. What the game
++// can see was read off Battlezone's own calls: the arguments it passes, the
++// structures it reads back and the events it waits for.
++#include "hle_adhoc_game.hpp"
++#include "hle_common.hpp"
++
++#include "adhoc/client.hpp"
++#include "adhoc/game_mode.hpp"
++#include "adhoc/matching.hpp"
++
++#include "psprecomp/common.hpp"
++
++#include <algorithm>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <optional>
++#include <random>
++
++namespace portablekit::adhoc_game {
++namespace {
++
++using adhoc::Client;
++using adhoc::GameMode;
++using adhoc::Mac;
++using adhoc::Matching;
++
++constexpr std::uint32_t kInvalidArg = 0x80410711u;
++constexpr std::uint32_t kNotInitialized = 0x80410712u;
++constexpr std::uint32_t kAlreadyCreated = 0x80410713u;
++constexpr std::uint32_t kNotInGameMode = 0x80410709u;
++constexpr std::uint32_t kNotCreated = 0x80410714u;
++constexpr std::uint32_t kCtlInvalidArg = 0x80410B04u;
++constexpr std::uint32_t kCtlTimeout = 0x80410B05u;
++constexpr std::uint32_t kCtlNotInitialized = 0x80410B08u;
++constexpr std::uint32_t kMatchingInvalidMode = 0x80410801u;
++constexpr std::uint32_t kMatchingInvalidId = 0x80410807u;
++constexpr std::uint32_t kMatchingUnknownTarget = 0x8041080Bu;
++constexpr std::uint32_t kMatchingNotInitialized = 0x80410813u;
++
++constexpr std::uint32_t kEventError = 0u;
++constexpr std::uint32_t kEventDisconnect = 2u;
++constexpr std::uint32_t kEventGameMode = 4u;
++
++constexpr std::uint16_t kGameModePort = 31000;
++constexpr std::size_t kPortBuffer = 64u * 1024u;
++constexpr std::uint32_t kMaxOptionBytes = 1024u;
++
++Host host;
++
++std::uint64_t now_ms() { return kernel().now_us() / 1000u; }
++
++void finish(AllegrexContext &ctx, const char *name, std::uint32_t result, const std::string &note = {}) {
++    if (Client::tracing())
++        Client::log(std::string("[adhoc] ") + name + " = " + psprecomp::hex32(result) + (note.empty() ? "" : " " + note),
++                    true);
++    kernel().finish(ctx, result);
++}
++
++Mac read_mac(const psprecomp::GuestMemory &memory, std::uint32_t address) {
++    Mac mac{};
++    for (std::uint32_t i = 0; i < 6u; ++i) mac[i] = memory.load8(address + i);
++    return mac;
++}
++void write_mac(psprecomp::GuestMemory &memory, std::uint32_t address, const Mac &mac) {
++    for (std::uint32_t i = 0; i < 6u; ++i) memory.store8(address + i, mac[i]);
++}
++std::string read_bytes(const psprecomp::GuestMemory &memory, std::uint32_t address, std::uint32_t size) {
++    std::string out(size, '\0');
++    for (std::uint32_t i = 0; i < size; ++i) out[i] = static_cast<char>(memory.load8(address + i));
++    return out;
++}
++void write_bytes(psprecomp::GuestMemory &memory, std::uint32_t address, const std::string &data, std::uint32_t room) {
++    for (std::uint32_t i = 0; i < room && i < data.size(); ++i)
++        memory.store8(address + i, static_cast<std::uint8_t>(data[i]));
++}
++
++// One datagram port of the client.
++class PortLink final : public adhoc::Link {
++public:
++    ~PortLink() override { close(); }
++    bool open(std::uint16_t port) {
++        close();
++        port_ = port;
++        handle_ = Client::get().pdp_open(port, kPortBuffer);
++        return handle_ != 0;
++    }
++    void close() {
++        if (handle_ != 0) Client::get().pdp_close(handle_);
++        handle_ = 0;
++    }
++    void send(const Mac &destination, const std::string &data) override {
++        if (handle_ != 0) Client::get().pdp_send(handle_, destination, port_, data.data(), data.size());
++    }
++    std::optional<std::pair<Mac, std::string>> receive() override {
++        if (handle_ == 0) return std::nullopt;
++        auto datagram = Client::get().pdp_receive(handle_);
++        if (!datagram) return std::nullopt;
++        return std::pair{datagram->source, std::move(datagram->data)};
++    }
++
++private:
++    int handle_{};
++    std::uint16_t port_{};
++};
++
++// Game mode ----------------------------------------------------------------------
++
++struct Block {
++    std::uint32_t address{};
++    std::uint32_t size{};
++};
++
++struct GameModeState {
++    PortLink link;
++    GameMode mode{link};
++    GameMode::Phase reported{GameMode::Phase::Idle};
++    std::optional<Block> master;
++    // By the id CreateReplica answers with: the station's place in the
++    // group. Battlezone deletes its replicas by that place, not by the id.
++    std::map<std::uint32_t, Block> replicas;
++};
++
++GameModeState &game_mode() {
++    static GameModeState value;
++    return value;
++}
++
++void enter(AllegrexContext &ctx, const char *name, const std::string &group) {
++    GameModeState &g = game_mode();
++    g.reported = GameMode::Phase::Forming;
++    if (!g.link.open(kGameModePort) || !host.join(group)) {
++        Client::log("[adhoc] game mode cannot start: ad hoc play is off or has no server", true);
++        reset_game_mode();
++        host.notify(kEventError, kCtlTimeout);
++    }
++    finish(ctx, name, 0u, "group \"" + group + "\"");
++}
++
++void pump_game_mode() {
++    GameModeState &g = game_mode();
++    if (g.reported == GameMode::Phase::Idle) return;
++    g.mode.tick(now_ms());
++    const GameMode::Phase phase = g.mode.phase();
++    if (phase == g.reported) return;
++    if (phase == GameMode::Phase::Active) {
++        g.reported = phase;
++        Client::log("[adhoc] game mode: " + std::to_string(g.mode.members().size()) + " stations are in", true);
++        host.notify(kEventGameMode, 0u);
++    } else if (phase == GameMode::Phase::Failed) {
++        Client::log("[adhoc] game mode: not everyone came in time", true);
++        reset_game_mode();
++        Client::get().leave();
++        host.notify(kEventError, kCtlTimeout);
++    }
++}
++
++void register_game_mode(HleRegistrar &hle) {
++    // (const char group[8], int type, int count, const mac *stations,
++    //  u32 timeout_us, int flag)
++    hle.add("sceNetAdhocctl", "sceNetAdhocctlCreateEnterGameMode", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocctlCreateEnterGameMode";
++        if (!host.ctl_initialized()) return finish(ctx, name, kCtlNotInitialized);
++        const std::uint32_t count = arg(ctx, 2);
++        if (arg(ctx, 0) == 0u || arg(ctx, 3) == 0u || count < 2u || count > GameMode::kMaxStations)
++            return finish(ctx, name, kCtlInvalidArg);
++        std::vector<Mac> stations;
++        for (std::uint32_t i = 0; i < count; ++i) stations.push_back(read_mac(rt.memory(), arg(ctx, 3) + i * 6u));
++        reset_game_mode();
++        static std::random_device random;
++        if (!game_mode().mode.host(host.own_mac(), std::move(stations), random(), now_ms(), arg(ctx, 4) / 1000u))
++            return finish(ctx, name, kCtlInvalidArg);
++        enter(ctx, name, read_cstring(rt.memory(), arg(ctx, 0), 8u));
++    });
++    // (const char group[8], const mac *host, u32 timeout_us, int flag)
++    hle.add("sceNetAdhocctl", "sceNetAdhocctlJoinEnterGameMode", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocctlJoinEnterGameMode";
++        if (!host.ctl_initialized()) return finish(ctx, name, kCtlNotInitialized);
++        if (arg(ctx, 0) == 0u || arg(ctx, 1) == 0u) return finish(ctx, name, kCtlInvalidArg);
++        reset_game_mode();
++        game_mode().mode.join(host.own_mac(), read_mac(rt.memory(), arg(ctx, 1)), now_ms(), arg(ctx, 2) / 1000u);
++        enter(ctx, name, read_cstring(rt.memory(), arg(ctx, 0), 8u));
++    });
++    hle.add("sceNetAdhocctl", "sceNetAdhocctlExitGameMode", [](Runtime &, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocctlExitGameMode";
++        if (!host.ctl_initialized()) return finish(ctx, name, kCtlNotInitialized);
++        reset_game_mode();
++        Client::get().leave();
++        (void)Client::get().take_events();
++        host.notify(kEventDisconnect, 0u);
++        finish(ctx, name, 0u);
++    });
++    // SceNetAdhocctlGameModeInfo: int count, mac stations[16].
++    hle.add("sceNetAdhocctl", "sceNetAdhocctlGetGameModeInfo", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocctlGetGameModeInfo";
++        if (!host.ctl_initialized()) return finish(ctx, name, kCtlNotInitialized);
++        if (arg(ctx, 0) == 0u) return finish(ctx, name, kCtlInvalidArg);
++        const auto &stations = game_mode().mode.members();
++        rt.memory().store32(arg(ctx, 0), static_cast<std::uint32_t>(stations.size()));
++        for (std::size_t i = 0; i < stations.size(); ++i)
++            write_mac(rt.memory(), arg(ctx, 0) + 4u + static_cast<std::uint32_t>(i) * 6u, stations[i]);
++        finish(ctx, name, 0u, std::to_string(stations.size()) + " stations");
++    });
++
++    const auto publish = [](Runtime &rt) {
++        GameModeState &g = game_mode();
++        g.mode.publish(read_bytes(rt.memory(), g.master->address, g.master->size), now_ms());
++    };
++    // (const void *data, int size)
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeCreateMaster", [publish](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocGameModeCreateMaster";
++        GameModeState &g = game_mode();
++        if (g.mode.phase() != GameMode::Phase::Active) return finish(ctx, name, kNotInGameMode);
++        if (g.master) return finish(ctx, name, kAlreadyCreated);
++        if (arg(ctx, 0) == 0u || arg(ctx, 1) == 0u || arg(ctx, 1) > 1024u) return finish(ctx, name, kInvalidArg);
++        g.master = Block{arg(ctx, 0), arg(ctx, 1)};
++        publish(rt);
++        finish(ctx, name, 0u);
++    });
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeUpdateMaster", [publish](Runtime &rt, AllegrexContext &ctx) {
++        if (!game_mode().master) return finish(ctx, "sceNetAdhocGameModeUpdateMaster", kNotCreated);
++        publish(rt);
++        finish(ctx, "sceNetAdhocGameModeUpdateMaster", 0u);
++    });
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeDeleteMaster", [](Runtime &, AllegrexContext &ctx) {
++        const bool existed = game_mode().master.has_value();
++        game_mode().master.reset();
++        finish(ctx, "sceNetAdhocGameModeDeleteMaster", existed ? 0u : kNotCreated);
++    });
++    // (const mac *station, void *data, int size)
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeCreateReplica", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocGameModeCreateReplica";
++        GameModeState &g = game_mode();
++        if (g.mode.phase() != GameMode::Phase::Active) return finish(ctx, name, kNotInGameMode);
++        if (arg(ctx, 0) == 0u || arg(ctx, 1) == 0u || arg(ctx, 2) == 0u) return finish(ctx, name, kInvalidArg);
++        const auto &stations = g.mode.members();
++        const auto found = std::find(stations.begin(), stations.end(), read_mac(rt.memory(), arg(ctx, 0)));
++        if (found == stations.end()) return finish(ctx, name, kInvalidArg);
++        const auto id = static_cast<std::uint32_t>(found - stations.begin());
++        g.replicas[id] = Block{arg(ctx, 1), arg(ctx, 2)};
++        finish(ctx, name, id);
++    });
++    // (int id, SceNetAdhocGameModeOptData *): u32 size, u32 updated,
++    // u64 time of the update. Copies the newest data in when there is any.
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeUpdateReplica", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocGameModeUpdateReplica";
++        GameModeState &g = game_mode();
++        const auto replica = g.replicas.find(arg(ctx, 0));
++        if (replica == g.replicas.end()) return finish(ctx, name, kNotCreated);
++        pump_game_mode();
++        const auto &stations = g.mode.members();
++        const auto snapshot =
++            replica->first < stations.size() ? g.mode.take(stations[replica->first]) : std::optional<GameMode::Snapshot>{};
++        if (snapshot) write_bytes(rt.memory(), replica->second.address, snapshot->data, replica->second.size);
++        if (const std::uint32_t info = arg(ctx, 1); info != 0u) {
++            rt.memory().store32(info + 4u, snapshot ? 1u : 0u);
++            if (snapshot) store64(rt.memory(), info + 8u, snapshot->received_ms * 1000u);
++        }
++        finish(ctx, name, 0u, snapshot ? "new" : "");
++    });
++    hle.add("sceNetAdhoc", "sceNetAdhocGameModeDeleteReplica", [](Runtime &, AllegrexContext &ctx) {
++        const bool existed = game_mode().replicas.erase(arg(ctx, 0)) != 0u;
++        finish(ctx, "sceNetAdhocGameModeDeleteReplica", existed ? 0u : kNotCreated);
++    });
++}
++
++// Matching -------------------------------------------------------------------------
++
++// The game's handler gets its events in a thread of the matching's own, as on
++// a PSP: Battlezone's waits for semaphores and accepts connections in it.
++struct Context {
++    PortLink link;
++    std::unique_ptr<Matching> matching;
++    std::uint32_t handler{};
++    std::uint16_t port{};
++    std::uint32_t scratch{}; // guest memory for a mac and the optional data
++    SceUID thread{};
++    bool stopping{};
++    std::deque<Matching::Notice> notices;
++};
++
++bool matching_ready = false;
++std::uint32_t next_context = 1u;
++std::map<std::uint32_t, std::shared_ptr<Context>> contexts;
++std::map<SceUID, std::pair<std::uint32_t, std::shared_ptr<Context>>> context_of_thread;
++std::uint32_t thread_entry = 0u;
++
++void pump_matching() {
++    for (auto &[id, context] : contexts) {
++        context->matching->tick(now_ms());
++        for (auto &notice : context->matching->take_notices()) context->notices.push_back(std::move(notice));
++    }
++}
++
++// The whole of that thread: guest address thread_entry runs this, and every
++// path comes back to it.
++void event_thread(psprecomp::CorpusRuntime &corpus, AllegrexContext &ctx) {
++    Runtime &rt = static_cast<Runtime &>(corpus);
++    const auto found = context_of_thread.find(kernel().current_uid());
++    ctx.set_gpr(31, thread_entry);
++    if (found == context_of_thread.end() || found->second.second->stopping) {
++        if (found != context_of_thread.end()) context_of_thread.erase(found);
++        kernel().exit_current_thread(ctx, 0, true);
++        return;
++    }
++    const auto [id, context] = found->second;
++    if (context->notices.empty()) {
++        kernel().wait_host(ctx, std::nullopt, [context = context](bool) -> std::optional<std::uint32_t> {
++            if (context->notices.empty() && !context->stopping) return std::nullopt;
++            return 0u;
++        });
++        return;
++    }
++    const Matching::Notice notice = std::move(context->notices.front());
++    context->notices.pop_front();
++    write_mac(rt.memory(), context->scratch, notice.peer);
++    write_bytes(rt.memory(), context->scratch + 16u, notice.data, kMaxOptionBytes);
++    const auto length = static_cast<std::uint32_t>(std::min<std::size_t>(notice.data.size(), kMaxOptionBytes));
++    if (Client::tracing())
++        Client::log("[adhoc] matching " + std::to_string(id) + " event " + std::to_string(notice.event) + " from " +
++                        adhoc::format_mac(notice.peer), true);
++    kernel().call_guest(ctx, context->handler,
++                        {id, notice.event, context->scratch, length, length != 0u ? context->scratch + 16u : 0u},
++                        [](AllegrexContext &after, std::uint32_t) { kernel().finish(after, 0u); }, 5u);
++}
++
++Context *find_context(std::uint32_t id) {
++    const auto found = contexts.find(id);
++    return found != contexts.end() ? found->second.get() : nullptr;
++}
++
++void stop_context(Context &context) {
++    if (context.matching->running()) context.matching->stop();
++    context.stopping = true;
++    context.notices.clear();
++    context.thread = 0;
++    context.link.close();
++}
++
++std::string option(Runtime &rt, std::uint32_t length, std::uint32_t address) {
++    if (address == 0u || length == 0u) return {};
++    return read_bytes(rt.memory(), address, std::min(length, kMaxOptionBytes));
++}
++
++void register_matching(HleRegistrar &hle) {
++    const char *library = "sceNetAdhocMatching";
++    hle.add(library, "sceNetAdhocMatchingInit", [](Runtime &, AllegrexContext &ctx) {
++        matching_ready = true;
++        finish(ctx, "sceNetAdhocMatchingInit", 0u);
++    });
++    hle.add(library, "sceNetAdhocMatchingTerm", [](Runtime &, AllegrexContext &ctx) {
++        for (auto &[id, context] : contexts) stop_context(*context);
++        contexts.clear();
++        matching_ready = false;
++        finish(ctx, "sceNetAdhocMatchingTerm", 0u);
++    });
++    // (int mode, int max_members, u16 port, int buffer, u32 hello_us,
++    //  u32 keepalive_us, int retries, u32 resend_us, handler)
++    hle.add(library, "sceNetAdhocMatchingCreate", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocMatchingCreate";
++        if (!matching_ready) return finish(ctx, name, kMatchingNotInitialized);
++        if (arg(ctx, 0) < 1u || arg(ctx, 0) > 3u) return finish(ctx, name, kMatchingInvalidMode);
++        if (thread_entry == 0u) {
++            const std::int32_t block = kernel().allocate_block("matching entry", 1u, 0x100u, 0u);
++            if (block < 0) return finish(ctx, name, static_cast<std::uint32_t>(block));
++            thread_entry = kernel().find_block(block)->address;
++            rt.register_function(thread_entry, &event_thread, "matching event thread");
++        }
++        auto context = std::make_shared<Context>();
++        const std::int32_t scratch = kernel().allocate_block("matching events", 1u, 16u + kMaxOptionBytes, 0u);
++        if (scratch < 0) return finish(ctx, name, static_cast<std::uint32_t>(scratch));
++        context->scratch = kernel().find_block(scratch)->address;
++        Matching::Config config;
++        config.mode = static_cast<Matching::Mode>(arg(ctx, 0));
++        config.max_members = std::max<std::uint32_t>(arg(ctx, 1), 2u);
++        config.hello_ms = std::max<std::uint32_t>(arg(ctx, 4) / 1000u, 50u);
++        config.keepalive_ms = std::max<std::uint32_t>(arg(ctx, 5) / 1000u, 50u);
++        config.retries = arg(ctx, 6);
++        config.resend_ms = std::max<std::uint32_t>(arg(ctx, 7) / 1000u, 50u);
++        context->port = static_cast<std::uint16_t>(arg(ctx, 2));
++        // The ninth argument is on the stack.
++        context->handler = rt.memory().load32(ctx.gpr[29]);
++        context->matching = std::make_unique<Matching>(context->link, host.own_mac(), config);
++        const std::uint32_t id = next_context++;
++        contexts[id] = std::move(context);
++        finish(ctx, name, id);
++    });
++    // (int id, int event_priority, int event_stack, int input_priority,
++    //  int input_stack, int option_length, const void *option)
++    hle.add(library, "sceNetAdhocMatchingStart", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocMatchingStart";
++        const auto found = contexts.find(arg(ctx, 0));
++        if (found == contexts.end()) return finish(ctx, name, kMatchingInvalidId);
++        Context &context = *found->second;
++        if (!context.link.open(context.port)) return finish(ctx, name, kInvalidArg);
++        const std::int32_t thread = kernel().create_thread("SceNetAdhocMatchingEvent", thread_entry, arg(ctx, 1),
++                                                           std::max<std::uint32_t>(arg(ctx, 2), 0x1000u), 0u, ctx.gpr[28]);
++        if (thread < 0) return finish(ctx, name, static_cast<std::uint32_t>(thread));
++        context.stopping = false;
++        context.thread = thread;
++        context_of_thread[thread] = {found->first, found->second};
++        context.matching->start(option(rt, arg(ctx, 5), arg(ctx, 6)), now_ms());
++        (void)kernel().start_thread(ctx, thread, 0u, 0u);
++        finish(ctx, name, 0u);
++    });
++    hle.add(library, "sceNetAdhocMatchingStop", [](Runtime &, AllegrexContext &ctx) {
++        Context *context = find_context(arg(ctx, 0));
++        if (context != nullptr) stop_context(*context);
++        finish(ctx, "sceNetAdhocMatchingStop", context != nullptr ? 0u : kMatchingInvalidId);
++    });
++    hle.add(library, "sceNetAdhocMatchingDelete", [](Runtime &, AllegrexContext &ctx) {
++        Context *context = find_context(arg(ctx, 0));
++        if (context != nullptr) stop_context(*context);
++        contexts.erase(arg(ctx, 0));
++        finish(ctx, "sceNetAdhocMatchingDelete", context != nullptr ? 0u : kMatchingInvalidId);
++    });
++    // (int id, const mac *, int option_length, const void *option)
++    hle.add(library, "sceNetAdhocMatchingSelectTarget", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocMatchingSelectTarget";
++        Context *context = find_context(arg(ctx, 0));
++        if (context == nullptr) return finish(ctx, name, kMatchingInvalidId);
++        if (arg(ctx, 1) == 0u) return finish(ctx, name, kMatchingUnknownTarget);
++        const Mac target = read_mac(rt.memory(), arg(ctx, 1));
++        const bool selected = context->matching->select(target, option(rt, arg(ctx, 2), arg(ctx, 3)), now_ms());
++        finish(ctx, name, selected ? 0u : kMatchingUnknownTarget, adhoc::format_mac(target));
++    });
++    hle.add(library, "sceNetAdhocMatchingCancelTarget", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocMatchingCancelTarget";
++        Context *context = find_context(arg(ctx, 0));
++        if (context == nullptr) return finish(ctx, name, kMatchingInvalidId);
++        if (arg(ctx, 1) == 0u) return finish(ctx, name, kMatchingUnknownTarget);
++        const Mac target = read_mac(rt.memory(), arg(ctx, 1));
++        finish(ctx, name, context->matching->cancel(target) ? 0u : kMatchingUnknownTarget, adhoc::format_mac(target));
++    });
++    // (int id, int *bytes, SceNetAdhocMatchingMember *): next, mac, 2 spare.
++    hle.add(library, "sceNetAdhocMatchingGetMembers", [](Runtime &rt, AllegrexContext &ctx) {
++        const char *name = "sceNetAdhocMatchingGetMembers";
++        constexpr std::uint32_t kMemberSize = 12u;
++        Context *context = find_context(arg(ctx, 0));
++        if (context == nullptr) return finish(ctx, name, kMatchingInvalidId);
++        if (arg(ctx, 1) == 0u) return finish(ctx, name, kInvalidArg);
++        const auto members = context->matching->members();
++        auto count = static_cast<std::uint32_t>(members.size());
++        if (const std::uint32_t buffer = arg(ctx, 2); buffer != 0u) {
++            count = std::min(count, rt.memory().load32(arg(ctx, 1)) / kMemberSize);
++            for (std::uint32_t i = 0; i < count; ++i) {
++                const std::uint32_t entry = buffer + i * kMemberSize;
++                rt.memory().store32(entry, i + 1u < count ? entry + kMemberSize : 0u);
++                write_mac(rt.memory(), entry + 4u, members[i]);
++                rt.memory().store16(entry + 10u, 0u);
++            }
++        }
++        rt.memory().store32(arg(ctx, 1), count * kMemberSize);
++        finish(ctx, name, 0u, std::to_string(count) + " members");
++    });
++}
++
++} // namespace
++
++void register_all(HleRegistrar &hle, const Host &services) {
++    host = services;
++    register_game_mode(hle);
++    register_matching(hle);
++}
++
++void pump() {
++    pump_game_mode();
++    pump_matching();
++}
++
++bool in_game_mode() { return game_mode().reported != GameMode::Phase::Idle; }
++
++void reset_game_mode() {
++    GameModeState &g = game_mode();
++    g.mode.leave();
++    g.link.close();
++    g.reported = GameMode::Phase::Idle;
++    g.master.reset();
++    g.replicas.clear();
++}
++
++} // namespace portablekit::adhoc_game
+diff --git a/host/hle/hle_adhoc_game.hpp b/host/hle/hle_adhoc_game.hpp
+new file mode 100644
+index 0000000..5f9f633
+--- /dev/null
++++ b/host/hle/hle_adhoc_game.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++
++// Game mode and sceNetAdhocMatching (hle_adhoc_game.cpp), and what they need
++// from the rest of the ad hoc HLE (hle_adhoc.cpp).
++#include "adhoc/protocol.hpp"
++
++#include <cstdint>
++#include <string>
++
++namespace portablekit {
++
++class HleRegistrar;
++
++namespace adhoc_game {
++
++struct Host {
++    adhoc::Mac (*own_mac)();
++    void (*notify)(std::uint32_t event, std::uint32_t error); // the adhocctl handlers
++    bool (*ctl_initialized)();
++    bool (*join)(const std::string &group); // false: ad hoc play is off or has no server
++};
++
++void register_all(HleRegistrar &hle, const Host &host);
++// Runs both protocols. Called on the emulation thread at every vblank.
++void pump();
++[[nodiscard]] bool in_game_mode();
++void reset_game_mode();
++
++} // namespace adhoc_game
++} // namespace portablekit
+diff --git a/host/hle/hle_io.cpp b/host/hle/hle_io.cpp
+index 63173f8..ae9855e 100644
+--- a/host/hle/hle_io.cpp
++++ b/host/hle/hle_io.cpp
+@@ -1075,6 +1075,12 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &disc_image, con
+         umd_callback() = 0;
+         kernel().finish(ctx, 0u);
+     });
++    // sceUmdGetDiscInfo(SceUmdDiscInfo *): u32 size, u32 type (0x10 game).
++    hle.add("sceUmdUser", "sceUmdGetDiscInfo", [](Runtime &rt, AllegrexContext &ctx) {
++        if (arg(ctx, 0) == 0u) return kernel().finish(ctx, 0x80010016u);
++        rt.memory().store32(arg(ctx, 0) + 4u, 0x10u);
++        kernel().finish(ctx, 0u);
++    });
+     // Waiting for the drive to reach a state it is already in returns at once,
+     // which is every state this host has.
+     // 1 when a disc is in the drive.
