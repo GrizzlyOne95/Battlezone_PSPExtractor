@@ -1,5 +1,5 @@
 #include "bz_hooks.hpp"
-#include "bz_guest.hpp"
+#include "bz_replace.hpp"
 
 #include <string>
 
@@ -28,8 +28,10 @@ void when_started_up(portablekit::HleRegistrar &hle, std::function<void(psprecom
 
 void register_extra_hle(portablekit::HleRegistrar &hle) {
     register_nettest(hle);
+    register_replacement_test(hle);
 }
 void patch_loaded_image(psprecomp::Runtime &rt, const psprecomp::Elf32Image &) {
+    install_replacements(rt);
     // NetGameBuildStationList (0x588e0) copies 16 stations out of a buffer that
     // holds 4, and the main thread's stack is the last thing in memory, so the
     // copy runs off its end. Keep a page there that nothing uses.

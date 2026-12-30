@@ -4,7 +4,7 @@ Turns the program on your own Battlezone disc into C++, and builds it for Linux 
 
 The recompiler and the PSP system layer are [PortableKit](https://github.com/TeamGDB/PortableKit) (MIT). This folder holds what Battlezone needs on top of it.
 
-**Nothing from the game is in this repository.** You need the USA release (ULUS-10156) as an `.iso` file, made from your own disc. The generated C++ and the finished program are made from the game's code, so keep both to yourself. Everything the steps below make goes into `build/`, which Git ignores.
+**No game files and no generated game code are in this repository.** The functions in `game/` are written by hand, but they follow what the game's own code does step by step. You need the USA release (ULUS-10156) as an `.iso` file, made from your own disc. The generated C++ and the finished program are made from the game's code, so keep both to yourself. Everything the steps below make goes into `build/`, which Git ignores.
 
 ## What is here
 
@@ -12,6 +12,7 @@ The recompiler and the PSP system layer are [PortableKit](https://github.com/Tea
 | --- | --- |
 | `CMakeLists.txt` | The build |
 | `host/` | The game's identity and keys, its hooks, a network test, and the Windows log file |
+| `game/` | Six of the game's functions rewritten by hand as C++: damage, combo hits, contact impulses, hovering, driving and the end of a nitro |
 | `patches/` | Changes to PortableKit: ad hoc game mode and matching, network pacing, movie frames, and vector maths that gives the same bits on every system |
 | `tools/`, `windows/` | The Windows toolchain, packing script, launchers and player's readme |
 | `tests/` | Tests to run with your disc image |
@@ -50,6 +51,7 @@ Run everything from the top of this repository.
 
    ```bash
    build/native/portablekit/psp_recomp build/play/EBOOT.ELF --auto build/corpus/generated 0x08804000
+   python3 reverse_engineering/native/tools/hook_units.py build/corpus/generated
    cmake -S reverse_engineering/native -B build/native
    cmake --build build/native --target BattlezoneNative
    ```
@@ -99,8 +101,18 @@ The Windows program is cross-compiled on Linux, or in WSL, with MinGW-w64 (`g++-
 
 Copy `build/win/Battlezone PSP` to the Windows PC and follow the `README.txt` in it. People who play together need builds from the same version of this folder, whichever system each of them uses.
 
+## The rewritten functions
+
+The program uses the functions in `game/` in place of the game's own. `BZPSP_ORIGINAL=all`, or a comma-separated list of their names, runs the game's own code instead. To add one:
+
+1. Add `BZ_FUNCTION(address, name)` to `host/replaced_functions.inc`, or `BZ_POINT` for one that tests only stub.
+2. Write it in `game/` as a coroutine. It calls the game's other functions with `co_await call(...)`.
+3. Run `tools/hook_units.py` again, as after every fresh recompile, and build.
+4. Add its inputs to `host/bz_replacement_test.cpp`. Keep the comparison on random inputs: it finds mistakes that the recorded traces miss.
+
 ## Tests
 
+- `tests/repltest.sh build/native/bin/BattlezoneNative "/path/to/your disc.iso"`: each function in `game/` against the golden traces in `../port/golden`, and against the game's own code on 20,000 random inputs. No window.
 - `tests/nettest.sh build/native/bin/BattlezoneNative "/path/to/your disc.iso"`: two copies on one machine go through the game's own lobby and lockstep code and must see the same inputs. No window.
 - PortableKit's own tests, with those the patches add: `cmake -S build/PortableKit -B build/pk-tests -G Ninja && cmake --build build/pk-tests && ctest --test-dir build/pk-tests`.
 
@@ -109,3 +121,5 @@ Copy `build/win/Battlezone PSP` to the Windows PC and follow the `README.txt` in
 Seen working on Linux with software graphics: the opening movie, the menus, a single player match, and a multiplayer match between two copies that kept every tank in the same place for 7,703 steps. The Windows build did the same under Wine, for a shorter time, and has not been run on Windows itself yet.
 
 Not tested: a real graphics card, a match played to its end, more than two people, two separate PCs, the internet, saving, and the tournament. It does not play with a real PSP or with PPSSPP.
+
+From a clean checkout of this folder, only the Linux build without a window has been repeated: steps 1 to 4, and the tests above. The window and the Windows steps were last run before the folder moved here.
